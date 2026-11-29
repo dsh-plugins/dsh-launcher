@@ -1846,6 +1846,9 @@ pub fn update_settings(
     if let Some(v) = settings.notification_tray {
         cfg.settings.notification_tray = v;
     }
+    if let Some(v) = settings.news_enabled {
+        cfg.settings.news_enabled = v;
+    }
     if let Some(v) = settings.news_source {
         cfg.settings.news_source = v.trim().to_string();
     }

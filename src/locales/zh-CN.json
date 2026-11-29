@@ -336,6 +336,7 @@
       "error": "错误 (error)",
       "hint": "运行日志写入数据目录 logs/latest.log，每次启动自动轮转上一份日志。"
     },
+    "newsEnabled": "显示首页新闻",
     "newsSource": "新闻来源",
     "newsSourcePlaceholder": "https://…/news.md 或本地 .md/.html 文件路径",
     "newsSourceHint":"支持 Markdown（GFM + 内联 HTML + &gt;!遮罩!&lt; 剧透语法）与 HTML 文件；内容会先经 XSS 过滤再展示在启动页右侧新闻区域，链接在新窗口打开。",

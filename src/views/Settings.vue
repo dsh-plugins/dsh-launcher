@@ -602,6 +602,12 @@ const pluginSourceColumns = computed(() => [
             </dsh-option>
           </dsh-select>
         </dsh-form-item>
+        <dsh-form-item :label="t('settings.newsEnabled')">
+          <dsh-switch
+            :model-value="store.settings.news_enabled"
+            @change="(value) => patchSettings({ news_enabled: Boolean(value) })"
+          />
+        </dsh-form-item>
         <dsh-form-item><template #label>{{ t('settings.newsSource') }}<HintIcon :content="t('settings.newsSourceHint')" /></template>
           <dsh-input
             v-model="newsSource"

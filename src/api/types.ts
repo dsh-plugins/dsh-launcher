@@ -132,6 +132,7 @@ export interface LauncherSettings {
   minimize_to_tray: boolean
   autostart: boolean
   last_instance_id: string | null
+  news_enabled: boolean
   news_source: string
   theme: ThemeMode
   log_level: LogLevel

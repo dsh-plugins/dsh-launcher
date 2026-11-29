@@ -161,6 +161,7 @@ function seedDb(): MockDb {
       minimize_to_tray: true,
       autostart: false,
       last_instance_id: 'i-main',
+      news_enabled: true,
       news_source: 'https://dsh-plug.in/api/news.md',
       theme: 'system',
       log_level: 'info',
@@ -206,6 +207,7 @@ function loadDb(): MockDb {
       const db = JSON.parse(raw) as MockDb
       db.cua ??= seedDb().cua
       // Backfill fields added after the mock db was persisted.
+      db.settings.news_enabled ??= true
       db.settings.log_level = db.settings.log_level ?? 'info'
       db.settings.proxy_enabled = db.settings.proxy_enabled ?? false
       db.settings.proxy_username ??= ''

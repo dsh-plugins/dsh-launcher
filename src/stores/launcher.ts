@@ -107,6 +107,7 @@ export const useLauncherStore = defineStore('launcher', {
       minimize_to_tray: true,
       autostart: false,
       last_instance_id: null,
+      news_enabled: true,
       news_source: 'https://dsh-plug.in/api/news.md',
       theme: 'system',
       log_level: 'info',
