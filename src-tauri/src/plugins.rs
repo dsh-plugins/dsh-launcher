@@ -2217,6 +2217,12 @@ fn newest_version(versions: &[SourceVersion], channel: UpdateChannel) -> Option<
 /// must not hold the plugin list hostage.
 const UPDATE_SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// 单个插件向索引登记的 npm 源查询版本的预算：慢源不能拖住整次检查。
+const DECLARED_REGISTRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 每个插件最多查询的登记源数量，防止异常索引放大请求量。
+const MAX_DECLARED_REGISTRIES: usize = 3;
+
 #[derive(Default)]
 struct UpdateIndex {
     versions: HashMap<String, Vec<SourceVersion>>,
@@ -2338,6 +2344,46 @@ fn allow_public_npm_update(
         Some(None) => false,
         None => !id.starts_with('@') || listed_public,
     }
+}
+
+/// 索引候选自己登记的 npm 源。更新检查默认向这些源各查一次版本，即使 profile
+/// 的 `.npmrc` / `pnpm-workspace.yaml` 没有配置该 scope：索引只记录目录制作时的
+/// 版本，源上的新发布不会自动反映到索引里。
+///
+/// 公开 npm 与已由 profile 路由覆盖的源不在此列——前者受 `allow_public_npm_update`
+/// 门禁约束，后者由 `check_plugin_updates` 的私有源分支查询，重复请求没有意义。
+fn declared_update_registries(
+    versions: &[SourceVersion],
+    scope_route: Option<&Option<String>>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in versions {
+        let Some(route) = npm_source_registry(&entry.source) else {
+            continue;
+        };
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => {
+                crate::log_warn!("插件索引登记的 npm 源无效，已跳过: {error}");
+                continue;
+            }
+        };
+        if is_public_registry(&route)
+            || matches!(scope_route, Some(Some(covered)) if covered == &route)
+            || out.contains(&route)
+        {
+            continue;
+        }
+        out.push(route);
+    }
+    if out.len() > MAX_DECLARED_REGISTRIES {
+        crate::log_warn!(
+            "插件登记了 {} 个 npm 源，只查询前 {MAX_DECLARED_REGISTRIES} 个",
+            out.len()
+        );
+        out.truncate(MAX_DECLARED_REGISTRIES);
+    }
+    out
 }
 
 /// One npm dist-tag target: the version it points at, plus when that version
@@ -2522,6 +2568,13 @@ pub async fn check_plugin_updates(
         let scope_route = (kind == DepKind::Npm)
             .then(|| profile_update_scope(&id, &npmrc, &workspace))
             .flatten();
+        // 必须在 retain 之前收集：retain 会按 profile 路由清空不匹配的索引候选，
+        // 而登记源正是要覆盖"profile 没有配置该 scope"的情况。
+        let declared = if kind == DepKind::Npm {
+            declared_update_registries(&versions, scope_route.as_ref())
+        } else {
+            Vec::new()
+        };
         let known_private = versions.iter().any(|entry| {
             npm_source_registry(&entry.source)
                 .is_some_and(|route| !route.is_ok_and(|url| is_public_registry(&url)))
@@ -2568,6 +2621,27 @@ pub async fn check_plugin_updates(
                     }
                     Err(error) => crate::log_warn!("查询插件 {id} 的私有 npm 源失败: {error}"),
                 }
+            }
+            // 索引登记源在 profile 私有源之后追加：同版本仍归因到索引条目，优先级
+            // 不变；索引落后时由这里提供更高版本。
+            for registry in declared {
+                let metadata = match tokio::time::timeout(
+                    DECLARED_REGISTRY_BUDGET,
+                    private_npm_metadata(&id, &registry, &npmrc),
+                )
+                .await
+                {
+                    Ok(Ok(metadata)) => metadata,
+                    Ok(Err(error)) => {
+                        crate::log_warn!("查询插件 {id} 在 {} 的版本失败: {error}", registry);
+                        continue;
+                    }
+                    Err(_) => {
+                        crate::log_warn!("查询插件 {id} 在 {} 的版本超时", registry);
+                        continue;
+                    }
+                };
+                versions.extend(SourceVersion::from_registry(registry, &metadata, channel));
             }
             let picked = newest_version(&versions, channel).map(|entry| {
                 (
@@ -5183,6 +5257,46 @@ mod tests {
     }
 
     #[test]
+    fn declared_registry_advances_an_index_without_profile_route() {
+        // profile 未配置该 scope 时，索引登记源仍要参与比较；索引落后时由它推进版本。
+        let registry = "https://npm.example.com/repository/npm/".to_owned();
+        let source = crate::market_index::InstallSource::Npm {
+            registry: Some(registry.clone()),
+        };
+        let catalog = SourceVersion {
+            version: "0.1.5".into(),
+            source: source.clone(),
+            source_id: Some("team".into()),
+        };
+        let versions = std::slice::from_ref(&catalog);
+        assert_eq!(
+            declared_update_registries(versions, None),
+            std::slice::from_ref(&registry),
+            "索引登记的源应当在无 profile 路由时被查询"
+        );
+
+        for (latest, expected, keeps_catalog) in
+            [("0.1.5", "0.1.5", true), ("0.1.6", "0.1.6", false)]
+        {
+            let mut candidates = versions.to_vec();
+            let metadata = serde_json::json!({ "dist-tags": { "latest": latest } });
+            candidates.extend(SourceVersion::from_registry(
+                registry.clone(),
+                &metadata,
+                UpdateChannel::Release,
+            ));
+            let picked = newest_version(&candidates, UpdateChannel::Release).unwrap();
+            assert_eq!(picked.version, expected);
+            assert_eq!(picked.source, source);
+            assert_eq!(
+                picked.source_id.as_deref(),
+                keeps_catalog.then_some("team"),
+                "同版本保留索引归因，新版本由登记源提供"
+            );
+        }
+    }
+
+    #[test]
     fn equal_versions_keep_the_first_source() {
         // 来源按优先级排序后传入：同一版本必须归因到更靠前的来源。
         let versions = [
@@ -5290,6 +5404,101 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn declared_registries_cover_only_plugins_own_non_public_sources() {
+        let private = "https://npm.example.com/repository/npm/";
+        let mirror = "https://mirror.example.com/npm/";
+        let npm = |registry: Option<&str>, id: &str| SourceVersion {
+            version: "1.0.0".into(),
+            source: crate::market_index::InstallSource::Npm {
+                registry: registry.map(str::to_owned),
+            },
+            source_id: Some(id.to_owned()),
+        };
+        let git = SourceVersion {
+            version: "1.0.0".into(),
+            source: crate::market_index::InstallSource::Git {
+                url: "https://github.com/foo/bar".into(),
+                commit: "a".repeat(40),
+                path: None,
+            },
+            source_id: Some("dsh-plugins".into()),
+        };
+
+        // 登记的非公开源按规范化结果返回，末尾斜杠保留。
+        assert_eq!(
+            declared_update_registries(&[npm(Some(private), "team")], None),
+            [private],
+            "登记的私有源应当进入查询列表"
+        );
+
+        // 重复地址只返回一次，顺序按首次出现排列。
+        let duplicated = [
+            npm(Some(private), "team"),
+            npm(Some(mirror), "mirror"),
+            npm(Some(private), "team"),
+        ];
+        assert_eq!(
+            declared_update_registries(&duplicated, None),
+            [private, mirror],
+            "重复源应当去重且保留首次出现的顺序"
+        );
+
+        // 公开 npm 源、未登记 registry 与 Git 来源都不产生查询目标。
+        let skipped = [
+            npm(Some("https://registry.npmjs.org"), "public"),
+            npm(None, "default"),
+            git,
+        ];
+        assert!(
+            declared_update_registries(&skipped, None).is_empty(),
+            "公开源、未登记源与 Git 来源都应当跳过"
+        );
+
+        // 非法登记地址（非 HTTPS、含凭据）跳过而不是 panic。
+        let invalid = [
+            npm(Some("http://npm.example.com"), "insecure"),
+            npm(Some("https://user:pass@example.com"), "credential"),
+            npm(Some(private), "team"),
+        ];
+        assert_eq!(
+            declared_update_registries(&invalid, None),
+            [private],
+            "非法登记源应当跳过，不影响其余合法源"
+        );
+
+        // profile 已路由到同一源时不再重复查询该地址。
+        let covered = Some(private.to_owned());
+        assert!(
+            declared_update_registries(&[npm(Some(private), "team")], Some(&covered)).is_empty(),
+            "已被 profile 路由覆盖的源不应当重复查询"
+        );
+
+        // 歧义 scope 只阻止公开 npm 兜底，登记源仍然要查。
+        assert_eq!(
+            declared_update_registries(&[npm(Some(private), "team")], Some(&None)),
+            [private],
+            "歧义 scope 不应当妨碍查询插件登记的源"
+        );
+
+        // 超过上限时按顺序截断，只保留前三个不同的登记源。
+        let many = [
+            npm(Some("https://a.example.com/"), "a"),
+            npm(Some("https://b.example.com/"), "b"),
+            npm(Some("https://c.example.com/"), "c"),
+            npm(Some("https://d.example.com/"), "d"),
+        ];
+        assert_eq!(
+            declared_update_registries(&many, None),
+            [
+                "https://a.example.com/",
+                "https://b.example.com/",
+                "https://c.example.com/",
+            ],
+            "登记源数量应当截断到上限"
+        );
     }
 
     #[tokio::test]
