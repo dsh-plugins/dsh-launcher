@@ -233,6 +233,8 @@ pub struct LauncherSettings {
     pub autostart: bool,
     #[serde(default)]
     pub last_instance_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub news_enabled: bool,
     /// News feed source: an http(s) URL or a local .md/.html file path.
     #[serde(default = "default_news_source")]
     pub news_source: String,
@@ -393,6 +395,7 @@ impl Default for LauncherSettings {
             minimize_to_tray: default_true(),
             autostart: false,
             last_instance_id: None,
+            news_enabled: true,
             news_source: default_news_source(),
             theme: default_theme(),
             log_level: default_log_level(),
@@ -486,6 +489,8 @@ pub struct SettingsPatch {
     pub notification_tray: Option<bool>,
     #[serde(default)]
     pub last_instance_id: Option<String>,
+    #[serde(default)]
+    pub news_enabled: Option<bool>,
     #[serde(default)]
     pub news_source: Option<String>,
     #[serde(default)]
@@ -795,6 +800,17 @@ mod tests {
         assert_eq!(out[0].confidence, Confidence::Official);
         assert_eq!(out[3].id, "github-topic");
         assert!(!out[3].enabled);
+    }
+
+    #[test]
+    fn news_enabled_defaults_on_and_preserves_opt_out() {
+        assert!(LauncherSettings::default().news_enabled);
+        let mut settings: LauncherSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.news_enabled);
+        settings.news_enabled = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: LauncherSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.news_enabled);
     }
 
     #[test]

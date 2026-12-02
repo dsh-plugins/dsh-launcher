@@ -13,6 +13,7 @@ import InstanceAccessLinks from '@/components/InstanceAccessLinks.vue'
 import type { CompatibilityReport as CompatibilityReportType } from '@/api/types'
 import CompatibilityReport from '@/components/CompatibilityReport.vue'
 import { useLauncherStore } from '@/stores/launcher'
+import { latestRequest } from '@/utils/latest-request'
 import { markedSpoiler } from '@/utils/marked-spoiler'
 import launcherDefaultIcon from '@/assets/launcher-orca.svg'
 import PageScrollbar from '@/components/PageScrollbar.vue'
@@ -235,33 +236,37 @@ watch(selectedInstanceId, () => {
 // watch change (e.g. navigating back to this page) — load profiles eagerly.
 onMounted(() => {
   if (selectedInstanceId.value) loadProfiles()
-  loadNews()
 })
 
 // --- News area ---------------------------------------------------------------
 
+// Wait for the saved preference before making any feed request on cold start.
+const newsEnabled = computed(() => store.loaded && store.settings.news_enabled)
+const newsRequests = latestRequest()
 const newsSource = computed(() => (store.settings.news_source ?? '').trim())
 const newsHtml = ref('')
 const newsLoading = ref(false)
 const newsError = ref('')
 
 async function loadNews() {
+  const request = newsRequests.begin()
   const src = newsSource.value
   newsHtml.value = ''
   newsError.value = ''
-  if (!src) return
-  newsLoading.value = true
+  newsLoading.value = newsEnabled.value && Boolean(src)
+  if (!newsLoading.value) return
   try {
     const content = await api.fetchNews(src)
-    newsHtml.value = renderNews(content, src)
+    if (newsRequests.isCurrent(request)) newsHtml.value = renderNews(content, src)
   } catch (e) {
-    newsError.value = String(e)
+    if (newsRequests.isCurrent(request)) newsError.value = String(e)
   } finally {
-    newsLoading.value = false
+    if (newsRequests.isCurrent(request)) newsLoading.value = false
   }
 }
 
-watch(newsSource, () => loadNews())
+watch([newsEnabled, newsSource], loadNews, { immediate: true })
+onBeforeUnmount(newsRequests.invalidate)
 
 // --- Mermaid diagrams --------------------------------------------------------
 // Renders ```mermaid blocks inside the news DOM after it is inserted. The
@@ -705,17 +710,19 @@ function goEditSelected() {
 
     <!-- Right news area: renders the configured md/html source (XSS-sanitized) -->
     <section class="news-area dl-page-content">
-      <div v-if="!newsSource" class="news-placeholder">{{ t('home.newsPlaceholder') }}</div>
-      <div v-else-if="newsLoading" class="news-placeholder">
-        <dsh-spin :size="20" />
-      </div>
-      <div v-else-if="newsError" class="news-placeholder news-error">
-        <span>{{ newsError }}</span>
-        <dsh-button variant="secondary" size="sm" @click="loadNews">{{ t('common.refresh') }}</dsh-button>
-      </div>
-      <PageScrollbar v-else>
-        <article ref="newsBody" class="news-body" v-html="newsHtml" @click="onNewsClick"></article>
-      </PageScrollbar>
+      <template v-if="newsEnabled">
+        <div v-if="!newsSource" class="news-placeholder">{{ t('home.newsPlaceholder') }}</div>
+        <div v-else-if="newsLoading" class="news-placeholder">
+          <dsh-spin :size="20" />
+        </div>
+        <div v-else-if="newsError" class="news-placeholder news-error">
+          <span>{{ newsError }}</span>
+          <dsh-button variant="secondary" size="sm" @click="loadNews">{{ t('common.refresh') }}</dsh-button>
+        </div>
+        <PageScrollbar v-else>
+          <article ref="newsBody" class="news-body" v-html="newsHtml" @click="onNewsClick"></article>
+        </PageScrollbar>
+      </template>
     </section>
   </div>
 </template>

@@ -336,6 +336,7 @@
       "error": "Error",
       "hint": "Runtime logs go to logs/latest.log in the data directory; the previous log is rotated on every launch."
     },
+    "newsEnabled": "Show news on the home page",
     "newsSource": "News source",
     "newsSourcePlaceholder": "https://…/news.md or a local .md/.html path",
     "newsSourceHint": "Markdown (GFM + inline HTML + the &gt;!spoiler!&lt; redaction syntax) and HTML are supported; content is XSS-sanitized before being shown in the news area on the home page, and links open in a new window.",
