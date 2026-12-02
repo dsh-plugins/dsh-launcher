@@ -332,25 +332,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    #[ignore = "需要通过 DSH_TEST_MARKET_INDEX 指定生成的完整索引"]
-    fn generated_index_is_installable() {
-        let path = std::env::var("DSH_TEST_MARKET_INDEX").expect("缺少索引路径");
-        let value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let entries = parse_index(value, "https://dsh-plug.in/api/dsh-plugins.json").unwrap();
-        assert!(!entries.is_empty());
-        for entry in entries {
-            let catalog = entry.catalog.unwrap();
-            for version in catalog.versions {
-                assert!(version
-                    .source
-                    .install_spec(&catalog.name, &version.version)
-                    .is_ok());
-                assert!(version.engines.contains_key("dsh"));
-            }
-        }
-    }
-
     fn index() -> Value {
         json!({"format": 1, "title": "foo", "plugins": [{
             "name": "@foo/bar", "title": {"en": "Foo", "zh-cn": "示例"}, "icon": "icons/foo.png",

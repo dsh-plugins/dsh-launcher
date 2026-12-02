@@ -12,11 +12,10 @@
     "build": "pnpm build:bridge && vue-tsc --noEmit && vite build",
     "tauri": "tauri",
     "tauri-dev": "tauri dev",
-    "test:network": "node --experimental-strip-types --test ci/network-access.test.mjs",
-    "test:release-notes": "node --test ci/release-notes.test.mjs",
-    "test:market": "node --experimental-strip-types --test ci/version-range.test.mjs ci/market.test.mjs ci/market-fetch.test.mjs ci/paginated-list.test.mjs",
-    "test:compatibility-ui": "node --experimental-strip-types --test ci/latest-request.test.mjs",
-    "test:packforge": "node --test src-tauri/packforge/worker.test.mjs ci/packforge-export.test.mjs"
+    "test:frontend": "node --experimental-strip-types --test tests/latest-request.test.mjs tests/market.test.mjs tests/market-fetch.test.mjs tests/network-access.test.mjs tests/notification-turn.test.mjs tests/paginated-list.test.mjs tests/version-range.test.mjs",
+    "test:packforge": "node --test src-tauri/packforge/worker.test.mjs tests/packforge-export.test.mjs",
+    "test:ci": "node --test ci/release-notes.test.mjs ci/bump-version.test.mjs",
+    "test": "pnpm test:frontend && pnpm test:packforge && pnpm test:ci"
   },
   "dependencies": {
     "@arco-design/web-vue": "^2.59.0",

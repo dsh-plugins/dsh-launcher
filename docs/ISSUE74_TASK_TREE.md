@@ -102,9 +102,6 @@ than through `pnpm build`, because `pnpm install` could not complete on this
 machine (see below). On CI the `quality` job installs first with
 `pnpm install --frozen-lockfile` and then runs `pnpm build`.
 
-Independent verification, including a mutation check, is recorded in
-[ISSUE74_VERIFICATION.md](./ISSUE74_VERIFICATION.md).
-
 ### Mutation check
 
 Reverting the predicate to exact-name equality made

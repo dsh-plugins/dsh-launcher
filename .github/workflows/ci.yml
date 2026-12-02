@@ -54,12 +54,10 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked
-      - name: 市场兼容性测试
-        run: pnpm test:market
+      - name: Frontend tests
+        run: pnpm test:frontend
       - name: 整合包互操作测试
         run: pnpm test:packforge
-      - name: 实例网络访问测试
-        run: pnpm test:network
       - name: Frontend build
         run: pnpm build
 
@@ -83,8 +81,6 @@ jobs:
         run: node --test ci/release-notes.test.mjs
       - name: Bump-version tests
         run: node --test ci/bump-version.test.mjs
-      - name: 通知已读轮次测试
-        run: node --experimental-strip-types --test ci/notification-turn.test.mjs
 
   prepare:
     needs: [quality, integration]

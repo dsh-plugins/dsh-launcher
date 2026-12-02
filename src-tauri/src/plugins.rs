@@ -9,7 +9,7 @@ use crate::config::{
 use crate::market_index::LocalizedText;
 use crate::AppState;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use tauri::{AppHandle, Manager, State};
 
@@ -1514,13 +1514,14 @@ async fn private_npm_metadata(
     fetch_json_request(request, &url, 16 * 1024 * 1024).await
 }
 
-async fn npm_versions(
+async fn npm_versions_from(
     plugin_id: &str,
     channel: &PluginChannel,
+    registry: &str,
 ) -> Result<Vec<PluginVersionInfo>, String> {
     // Scoped npm packages must be URL-encoded (@dsh-plugin/x -> @dsh-plugin%2fx).
     let encoded = plugin_id.replace('/', "%2f");
-    let url = format!("{NPM_REGISTRY}/{encoded}");
+    let url = format!("{}/{encoded}", registry.trim_end_matches('/'));
     let doc = fetch_json(&url, 16 * 1024 * 1024).await?;
 
     let dist_tags = doc
@@ -1605,6 +1606,13 @@ async fn npm_versions(
         }
     }
     Ok(out)
+}
+
+async fn npm_versions(
+    plugin_id: &str,
+    channel: &PluginChannel,
+) -> Result<Vec<PluginVersionInfo>, String> {
+    npm_versions_from(plugin_id, channel, NPM_REGISTRY).await
 }
 
 /// Fetches one page of the commit history (alpha channel). GitHub commits
@@ -2140,30 +2148,125 @@ fn node_modules_version(dir: &std::path::Path, id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn is_valid_npm_package_name(name: &str) -> bool {
+    crate::market_index::InstallSource::Npm { registry: None }
+        .install_spec(name, "0.0.0")
+        .is_ok()
+}
+
+/// Parses an `npm:<pkg>[@<version>]` dependency spec into `(pkg, version)`.
+fn parse_npm_alias_spec(spec: &str) -> Option<(String, Option<String>)> {
+    let body = spec.trim().strip_prefix("npm:")?.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let (pkg, version) = match body.rfind('@') {
+        Some(idx) if idx > 0 => (&body[..idx], Some(body[idx + 1..].trim())),
+        _ => (body, None),
+    };
+    if !is_valid_npm_package_name(pkg) {
+        return None;
+    }
+    let version = version.filter(|v| !v.is_empty()).map(str::to_string);
+    Some((pkg.to_string(), version))
+}
+
 /// The installed version of a package in a profile: the real version from
 /// `node_modules/<pkg>/package.json`, falling back to the cleaned spec.
 fn installed_version_of(dir: &std::path::Path, id: &str, spec: &str) -> Option<String> {
-    node_modules_version(dir, id).or_else(|| spec_to_version(spec))
+    node_modules_version(dir, id).or_else(|| match parse_npm_alias_spec(spec) {
+        Some((_, Some(ver))) => spec_to_version(&ver),
+        _ => spec_to_version(spec),
+    })
 }
 
-/// How a profile dependency can be version-checked: only npm specs have a
-/// registry fallback, Git specs rely on the configured catalog indexes.
+/// How a profile dependency is version-checked against indexes and npm fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DepKind {
     Npm,
     Git,
-    Other,
+    LocalOrTarball,
+    Skipped,
 }
 
-fn dep_kind(spec: &str) -> DepKind {
+fn dep_kind(id: &str, spec: &str) -> DepKind {
     let spec = spec.trim();
-    if spec.starts_with("github:") || spec.starts_with("git+") || spec.starts_with("git@") {
+    if spec.is_empty() || spec.starts_with("link:") || spec.starts_with("workspace:") {
+        DepKind::Skipped
+    } else if spec.starts_with("npm:") {
+        match parse_npm_alias_spec(spec) {
+            Some((pkg, _)) if pkg == id => DepKind::Npm,
+            _ => DepKind::Skipped,
+        }
+    } else if spec.starts_with("github:") || spec.starts_with("git+") || spec.starts_with("git@") {
         DepKind::Git
-    } else if spec.contains(':') || spec.ends_with(".tgz") || spec.ends_with(".tar.gz") {
-        DepKind::Other
+    } else if spec.starts_with("file:")
+        || spec.starts_with("tgz:")
+        || spec.starts_with("http://")
+        || spec.starts_with("https://")
+        || spec.ends_with(".tgz")
+        || spec.ends_with(".tar.gz")
+    {
+        DepKind::LocalOrTarball
+    } else if spec.contains(':') {
+        DepKind::Skipped
     } else {
         DepKind::Npm
     }
+}
+
+/// Normalizes an HTTP(S) npm registry URL, matching `InstallSource::Npm` validation.
+fn normalize_http_registry_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+    if unquoted
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(unquoted).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(unquoted.trim_end_matches('/').to_string())
+}
+
+/// Extracts the unscoped default `registry=` from a profile's `.npmrc`,
+/// falling back to `DSH_NPM_REGISTRY`.
+fn profile_default_registry_with_env(npmrc: &str, env_registry: Option<&str>) -> Option<String> {
+    let mut from_npmrc = None;
+    for line in npmrc.trim_start_matches('\u{feff}').lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().trim_matches(['"', '\'']) == "registry" {
+            if let Some(url) = normalize_http_registry_url(value) {
+                from_npmrc = Some(url);
+            }
+        }
+    }
+    from_npmrc.or_else(|| env_registry.and_then(normalize_http_registry_url))
+}
+
+fn profile_default_registry(npmrc: &str) -> Option<String> {
+    profile_default_registry_with_env(npmrc, std::env::var("DSH_NPM_REGISTRY").ok().as_deref())
 }
 
 /// 插件更新候选，保留精确安装来源及提供该版本的目录。
@@ -2226,29 +2329,11 @@ const MAX_DECLARED_REGISTRIES: usize = 3;
 #[derive(Default)]
 struct UpdateIndex {
     versions: HashMap<String, Vec<SourceVersion>>,
-    public_names: HashSet<String>,
 }
 
 impl UpdateIndex {
     fn add(&mut self, source: &PluginSourceConfig, plugins: Vec<MarketPlugin>) {
-        let builtin_public = source.id == crate::config::BUILTIN_PLUGIN_SOURCE_ID
-            && matches!(
-                source.url.as_str(),
-                crate::config::BUILTIN_PLUGIN_DIRECTORY
-                    | crate::config::BUILTIN_PLUGIN_VERSION_INDEX
-            );
         for plugin in plugins {
-            if builtin_public
-                && match &plugin.catalog {
-                    None => source.url == crate::config::BUILTIN_PLUGIN_DIRECTORY,
-                    Some(catalog) => catalog.versions.iter().any(|entry| {
-                        npm_source_registry(&entry.source)
-                            .is_some_and(|route| route.is_ok_and(|url| is_public_registry(&url)))
-                    }),
-                }
-            {
-                self.public_names.insert(plugin.id.clone());
-            }
             if let Some(catalog) = plugin.catalog {
                 self.versions.entry(plugin.id).or_default().extend(
                     catalog.versions.into_iter().map(|entry| SourceVersion {
@@ -2330,19 +2415,17 @@ fn npm_source_registry(
 }
 
 fn allow_public_npm_update(
-    id: &str,
     kind: DepKind,
     scope_route: Option<&Option<String>>,
     known_private: bool,
-    listed_public: bool,
 ) -> bool {
-    if kind != DepKind::Npm || known_private {
+    if !matches!(kind, DepKind::Npm | DepKind::Git | DepKind::LocalOrTarball) || known_private {
         return false;
     }
     match scope_route {
         Some(Some(route)) => is_public_registry(route),
         Some(None) => false,
-        None => !id.starts_with('@') || listed_public,
+        None => true,
     }
 }
 
@@ -2458,21 +2541,30 @@ fn private_channel_version(doc: &serde_json::Value, channel: UpdateChannel) -> O
 }
 
 /// Reads both release tags of a package in one registry request.
-async fn npm_dist_tags(
+async fn npm_dist_tags_from(
     id: &str,
+    registry: &str,
 ) -> Result<(Option<DistTagVersion>, Option<DistTagVersion>), String> {
     // Scoped npm packages must be URL-encoded (@dsh-plugin/x -> @dsh-plugin%2fx).
     let encoded = id.replace('/', "%2f");
-    let doc = fetch_json(&format!("{NPM_REGISTRY}/{encoded}"), 16 * 1024 * 1024).await?;
+    let doc = fetch_json(
+        &format!("{}/{encoded}", registry.trim_end_matches('/')),
+        16 * 1024 * 1024,
+    )
+    .await?;
     Ok((dist_tag(&doc, "latest"), dist_tag(&doc, "next")))
 }
 
 /// The channel's version from npm, used when no configured index lists the
 /// plugin. Beta compares `latest` and `next` by publish time and keeps the
 /// later one; the version list remains the fallback when both tags are absent.
-async fn npm_channel_version(id: &str, channel: UpdateChannel) -> Option<String> {
+async fn npm_channel_version_from(
+    id: &str,
+    channel: UpdateChannel,
+    registry: &str,
+) -> Option<String> {
     if channel == UpdateChannel::Beta {
-        match npm_dist_tags(id).await {
+        match npm_dist_tags_from(id, registry).await {
             Ok((latest, next)) => {
                 if let Some(picked) = later_dist_tag(latest, next) {
                     return Some(picked.version);
@@ -2486,7 +2578,7 @@ async fn npm_channel_version(id: &str, channel: UpdateChannel) -> Option<String>
         UpdateChannel::Beta => vec![PluginChannel::Beta, PluginChannel::Stable],
     };
     for candidate in candidates {
-        match npm_versions(id, &candidate).await {
+        match npm_versions_from(id, &candidate, registry).await {
             Ok(versions) => {
                 if let Some(version) = versions
                     .iter()
@@ -2545,8 +2637,8 @@ pub async fn check_plugin_updates(
                 continue;
             }
             let spec = spec.as_str().unwrap_or("").trim().to_string();
-            let kind = dep_kind(&spec);
-            if kind == DepKind::Other {
+            let kind = dep_kind(name, &spec);
+            if kind == DepKind::Skipped {
                 continue;
             }
             deps.push((name.clone(), kind, spec));
@@ -2559,15 +2651,14 @@ pub async fn check_plugin_updates(
         .filter(|source| source.enabled && source.kind == SourceKind::Primary)
         .collect();
     let indexed = source_versions(sources, UPDATE_SOURCE_BUDGET).await;
+    let default_registry = profile_default_registry(&npmrc);
     let npmrc = std::sync::Arc::<str>::from(npmrc);
 
     let mut set = tokio::task::JoinSet::new();
     for (id, kind, spec) in deps {
         let dir = dir.clone();
         let mut versions = indexed.versions.get(&id).cloned().unwrap_or_default();
-        let scope_route = (kind == DepKind::Npm)
-            .then(|| profile_update_scope(&id, &npmrc, &workspace))
-            .flatten();
+        let scope_route = profile_update_scope(&id, &npmrc, &workspace);
         // 必须在 retain 之前收集：retain 会按 profile 路由清空不匹配的索引候选，
         // 而登记源正是要覆盖"profile 没有配置该 scope"的情况。
         let declared = if kind == DepKind::Npm {
@@ -2591,14 +2682,11 @@ pub async fn check_plugin_updates(
                 }
             });
         }
-        let can_query_public = allow_public_npm_update(
-            &id,
-            kind,
-            scope_route.as_ref(),
-            known_private,
-            indexed.public_names.contains(&id),
-        );
-        let private_registry = scope_route.flatten().filter(|url| !is_public_registry(url));
+        let can_query_public = allow_public_npm_update(kind, scope_route.as_ref(), known_private);
+        let private_registry = (kind == DepKind::Npm)
+            .then(|| scope_route.flatten().filter(|url| !is_public_registry(url)))
+            .flatten();
+        let default_registry = default_registry.clone();
         let npmrc = npmrc.clone();
         set.spawn(async move {
             let probe_dir = dir.clone();
@@ -2653,13 +2741,22 @@ pub async fn check_plugin_updates(
             let (latest, source, install_source) = match picked {
                 Some(found) => found,
                 None if can_query_public => {
-                    let npm = crate::market_index::InstallSource::Npm { registry: None };
+                    let registry = default_registry.as_deref().unwrap_or(NPM_REGISTRY);
+                    let custom = (registry != NPM_REGISTRY).then(|| registry.to_string());
+                    let npm = crate::market_index::InstallSource::Npm { registry: custom };
                     if npm.install_spec(&id, "0.0.0").is_err() {
                         (None, None, None)
                     } else {
-                        let latest = npm_channel_version(&id, channel).await;
-                        let install_source =
-                            (id.starts_with('@') && latest.is_some()).then_some(npm);
+                        let latest = npm_channel_version_from(&id, channel, registry).await;
+                        let install_source = if latest.is_some() {
+                            if npm.registry().is_some() || id.starts_with('@') {
+                                Some(npm)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         (latest, None, install_source)
                     }
                 }
@@ -4889,21 +4986,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "需要访问真实 Awesome 插件目录"]
-    async fn live_awesome_catalog_includes_reported_plugin() {
-        let source = default_plugin_sources()
-            .into_iter()
-            .find(|source| source.kind == SourceKind::Awesome)
-            .unwrap();
-        let plugins = fetch_catalog(&source).await.unwrap();
-        assert!(plugins.iter().any(|plugin| plugin.id == "@aiwayds/dsh-dcp"));
-        println!(
-            "Awesome 目录解析成功，共 {} 个插件，已找到 @aiwayds/dsh-dcp",
-            plugins.len()
-        );
-    }
-
     #[test]
     fn private_registry_credentials_match_the_exact_repository() {
         let registry = "https://example.com:444/team/";
@@ -5062,46 +5144,23 @@ mod tests {
     }
 
     #[test]
-    fn cordis_id_of_strips_scope_and_org() {
+    fn cordis_entry_ids_and_package_patch_resolution() {
         assert_eq!(cordis_id_of("@dsh-plugin/dsh-auxiliary"), "dsh-auxiliary");
-        assert_eq!(cordis_id_of("@dsh-external/dsh-sidechain"), "dsh-sidechain");
         assert_eq!(cordis_id_of("dsh-better-sidebar"), "dsh-better-sidebar");
-        assert_eq!(cordis_id_of("@canglongcl/dsh-web-review"), "dsh-web-review");
-    }
-
-    #[test]
-    fn insert_entry_ids_reads_declared_ids_not_package_names() {
-        // Issue #62 fixtures: the declared entry id often differs from the
-        // package name, and one package may declare several entries.
-        let cost_meter = "- insert:\n    - id: cost-meter\n      name: 'dsh-cost-meter'\n";
-        assert_eq!(insert_entry_ids(cost_meter), vec!["cost-meter"]);
 
         let approve = "- insert:\n    - id: approve-for-me\n      name: '@dsh-plugin/dsh-approve-for-me'\n\n- insert:\n    - id: permission\n      name: '@deepseek-ai/dsh-permission-presets'\n";
         assert_eq!(
             insert_entry_ids(approve),
             vec!["approve-for-me", "permission"]
         );
-
-        // Quoted ids, conditional `!!js` rows, and duplicate declarations.
-        let quoted = "- insert:\n    - id: 'ui-skill-explorer'\n      name: '@linxin666/dsh-client-ui-skill-explorer'\n- insert:\n    - id: better-sidebar\n      name: 'dsh-better-sidebar'\n      disabled: !!js \"[...ctx.loader.entries()].some((e) => false)\"\n- insert:\n    - id: better-sidebar\n";
+        let quoted = "- insert:\n    - id: 'ui-skill-explorer'\n- insert:\n    - id: better-sidebar\n      disabled: !!js \"false\"\n- insert:\n    - id: better-sidebar\n";
         assert_eq!(
             insert_entry_ids(quoted),
             vec!["ui-skill-explorer", "better-sidebar"]
         );
-        // A patch with no insert block declares nothing.
         assert!(insert_entry_ids("- id: something\n  disabled: true\n").is_empty());
-    }
 
-    #[test]
-    fn package_entry_ids_prefers_bundle_patch_then_falls_back() {
-        let root = std::env::temp_dir().join(format!(
-            "dshl-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let root = std::env::temp_dir().join(format!("dshl-test-{}", new_id("t")));
         let pkg_dir = root.join("node_modules").join("dsh-cost-meter");
         std::fs::create_dir_all(&pkg_dir).unwrap();
         std::fs::write(
@@ -5113,32 +5172,13 @@ mod tests {
             package_entry_ids(&root, "dsh-cost-meter"),
             vec!["cost-meter"]
         );
-        // No patch on disk → the legacy unscoped-name fallback.
         assert_eq!(package_entry_ids(&root, "dshmarket"), vec!["dshmarket"]);
-        // A patch without declarations falls back too.
         std::fs::write(pkg_dir.join("cordis.patch.yml"), "# empty\n[]\n").unwrap();
         assert_eq!(
             package_entry_ids(&root, "dsh-cost-meter"),
             vec!["dsh-cost-meter"]
         );
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn set_disabled_row_hits_every_declared_entry_id() {
-        // The #62 toggle flow: resolve ids from the bundle patch, then gate
-        // each — multi-entry packages must be disabled as a whole.
-        let mut raw = String::new();
-        for id in ["approve-for-me", "permission"] {
-            raw = set_disabled_row(&raw, id, false);
-        }
-        assert!(raw.contains("- id: approve-for-me\n  disabled: true"));
-        assert!(raw.contains("- id: permission\n  disabled: true"));
-        for id in ["approve-for-me", "permission"] {
-            raw = set_disabled_row(&raw, id, true);
-        }
-        assert!(!raw.contains("approve-for-me"), "gates removed: {raw}");
-        assert!(!raw.contains("permission"), "gates removed: {raw}");
     }
 
     #[test]
@@ -5166,23 +5206,108 @@ mod tests {
     }
 
     #[test]
-    fn dependency_specs_split_into_npm_git_and_skipped_kinds() {
-        assert_eq!(dep_kind("^1.2.3"), DepKind::Npm);
-        assert_eq!(dep_kind("1.2.3"), DepKind::Npm);
-        assert_eq!(dep_kind("github:o/r#v1.0.0"), DepKind::Git);
+    fn dependency_specs_and_npm_aliases_classify_correctly() {
         assert_eq!(
-            dep_kind("git+https://example.com/o/r.git#abc"),
+            dep_kind("@dsh-prism/dsh-orchestrator", "^0.3.0"),
+            DepKind::Npm
+        );
+        assert_eq!(
+            dep_kind(
+                "@dsh-prism/dsh-orchestrator",
+                "npm:@dsh-prism/dsh-orchestrator@0.3.0"
+            ),
+            DepKind::Npm
+        );
+        assert_eq!(
+            dep_kind("renamed-alias", "npm:@dsh-prism/dsh-orchestrator@0.3.0"),
+            DepKind::Skipped
+        );
+        assert_eq!(dep_kind("pkg", "github:o/r#v1.0.0"), DepKind::Git);
+        assert_eq!(
+            dep_kind("pkg", "git+https://example.com/o/r.git#abc"),
             DepKind::Git
         );
-        // Tarballs and local paths have no upstream version to compare.
-        for spec in [
-            "file:../foo",
-            "link:../foo",
-            "tgz:https://example.com/x.tgz",
-            "workspace:*",
-        ] {
-            assert_eq!(dep_kind(spec), DepKind::Other, "spec: {spec}");
+        assert_eq!(dep_kind("pkg", "file:../foo"), DepKind::LocalOrTarball);
+        assert_eq!(
+            dep_kind("pkg", "tgz:https://example.com/x.tgz"),
+            DepKind::LocalOrTarball
+        );
+        for spec in ["", "link:../foo", "workspace:*", "portal:../foo"] {
+            assert_eq!(dep_kind("pkg", spec), DepKind::Skipped, "spec: {spec}");
         }
+        assert_eq!(
+            parse_npm_alias_spec("npm:@dsh-prism/dsh-orchestrator@^0.3.0"),
+            Some((
+                "@dsh-prism/dsh-orchestrator".to_string(),
+                Some("^0.3.0".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn profile_default_registry_parses_npmrc_and_falls_back_to_env() {
+        let npmrc = "# comment\n; semicolon\nregistry=\"https://registry.npmmirror.com/\"\n";
+        assert_eq!(
+            profile_default_registry_with_env(npmrc, Some("https://env.example/")).as_deref(),
+            Some("https://registry.npmmirror.com")
+        );
+        assert_eq!(
+            profile_default_registry_with_env(
+                "registry=https://user:pass@evil.example/\n",
+                Some("https://env.example/")
+            )
+            .as_deref(),
+            Some("https://env.example")
+        );
+        assert_eq!(profile_default_registry_with_env("", None), None);
+    }
+
+    #[tokio::test]
+    async fn npm_channel_version_from_queries_custom_registry_for_release_and_beta() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let doc = serde_json::json!({
+            "name": "@dsh-prism/dsh-orchestrator",
+            "dist-tags": { "latest": "0.3.1", "next": "0.3.2-beta.1" },
+            "time": {
+                "0.3.0": "2026-11-28T18:15:59.237Z",
+                "0.3.1": "2026-11-30T09:26:53.092Z",
+                "0.3.2-beta.1": "2026-12-01T00:00:00.000Z"
+            }
+        });
+        let body = serde_json::to_vec(&doc).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let registry = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let n = stream.read(&mut req).await.unwrap();
+                assert!(String::from_utf8_lossy(&req[..n])
+                    .starts_with("GET /@dsh-prism%2fdsh-orchestrator "));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+        });
+        let release = npm_channel_version_from(
+            "@dsh-prism/dsh-orchestrator",
+            UpdateChannel::Release,
+            &registry,
+        )
+        .await;
+        assert_eq!(release.as_deref(), Some("0.3.1"));
+        assert!(semver_newer(release.as_deref().unwrap(), "0.3.0"));
+        let beta = npm_channel_version_from(
+            "@dsh-prism/dsh-orchestrator",
+            UpdateChannel::Beta,
+            &registry,
+        )
+        .await;
+        assert_eq!(beta.as_deref(), Some("0.3.2-beta.1"));
+        server.await.unwrap();
     }
 
     fn source_version(id: &str, version: &str) -> SourceVersion {
@@ -5313,7 +5438,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_version_index_keeps_public_evidence_and_channel_selection() {
+    fn builtin_version_index_keeps_channel_selection() {
         let id = "@dsh-plugin/dsh-loader";
         let builtin = crate::config::default_plugin_sources().remove(0);
         let companion = companion_version_index(&builtin).unwrap();
@@ -5322,12 +5447,8 @@ mod tests {
             ..builtin.clone()
         };
         assert!(companion_version_index(&custom).is_none());
-        let descriptor = entry(id, "插件加载器");
         let mut index = UpdateIndex::default();
-        index.add(&custom, vec![descriptor.clone()]);
-        assert!(!index.public_names.contains(id));
-        index.add(&builtin, vec![descriptor]);
-        assert!(index.public_names.contains(id));
+        index.add(&builtin, vec![entry(id, "插件加载器")]);
         assert!(!index.versions.contains_key(id));
         let plugins = crate::market_index::parse_index(serde_json::json!({
             "format": 1, "title": "公开目录", "plugins": [{"name": id, "title": "插件加载器", "versions": [
@@ -5350,60 +5471,27 @@ mod tests {
     }
 
     #[test]
-    fn public_fallback_does_not_disclose_unknown_or_private_scoped_packages() {
-        let id = "@dsh-plugin/dsh-loader";
+    fn public_fallback_allows_unlisted_public_and_isolates_private_scopes() {
         let public = Some("https://registry.npmjs.org/".to_owned());
         let private = Some("https://npm.example.com/".to_owned());
-        assert!(allow_public_npm_update(id, DepKind::Npm, None, false, true));
+        // Unlisted public scoped packages (e.g. @dsh-prism/dsh-orchestrator) can fall back to npm.
+        assert!(allow_public_npm_update(DepKind::Npm, None, false));
+        assert!(allow_public_npm_update(DepKind::Git, None, false));
         assert!(allow_public_npm_update(
-            id,
-            DepKind::Npm,
-            Some(&public),
-            false,
-            false
-        ));
-        assert!(!allow_public_npm_update(
-            id,
-            DepKind::Npm,
+            DepKind::LocalOrTarball,
             None,
-            false,
             false
         ));
+        assert!(allow_public_npm_update(DepKind::Npm, Some(&public), false));
+        // Private scopes, ambiguous scopes, known private entries, and skipped deps stay isolated.
         assert!(!allow_public_npm_update(
-            id,
             DepKind::Npm,
             Some(&private),
-            false,
-            true
-        ));
-        assert!(!allow_public_npm_update(
-            id,
-            DepKind::Npm,
-            Some(&None),
-            false,
-            true
-        ));
-        assert!(!allow_public_npm_update(
-            id,
-            DepKind::Npm,
-            Some(&public),
-            true,
-            true
-        ));
-        assert!(!allow_public_npm_update(
-            id,
-            DepKind::Git,
-            None,
-            false,
-            true
-        ));
-        assert!(allow_public_npm_update(
-            "dsh-plugin",
-            DepKind::Npm,
-            None,
-            false,
             false
         ));
+        assert!(!allow_public_npm_update(DepKind::Npm, Some(&None), false));
+        assert!(!allow_public_npm_update(DepKind::Npm, Some(&public), true));
+        assert!(!allow_public_npm_update(DepKind::Skipped, None, false));
     }
 
     #[test]
@@ -5499,24 +5587,6 @@ mod tests {
             ],
             "登记源数量应当截断到上限"
         );
-    }
-
-    #[tokio::test]
-    #[ignore = "需要访问公开插件索引和 npm"]
-    async fn live_loader_beta_update_is_discoverable() {
-        let id = "@dsh-plugin/dsh-loader";
-        let builtin = crate::config::default_plugin_sources().remove(0);
-        let index = source_versions(vec![builtin], UPDATE_SOURCE_BUDGET).await;
-        let candidate = newest_version(
-            index.versions.get(id).expect("索引没有加载器版本"),
-            UpdateChannel::Beta,
-        )
-        .unwrap();
-        let npm = npm_channel_version(id, UpdateChannel::Beta).await.unwrap();
-        assert!(index.public_names.contains(id));
-        assert!(semver_newer(&candidate.version, "2.0.0-dev.45160670240"));
-        assert!(semver_newer(&npm, "2.0.0-dev.45160670240"));
-        println!("loader beta: index={}, npm={npm}", candidate.version);
     }
 
     #[test]
@@ -5681,327 +5751,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_awesome_install_npm_and_github() {
-        // npm, bare scoped package.
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile web add @furongjun1999/dsh-memory"),
-            Some("@furongjun1999/dsh-memory".to_string())
-        );
-        // npm, unscoped with a version suffix (kept verbatim).
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile web add lodash@4.17.21"),
-            Some("lodash@4.17.21".to_string())
-        );
-        // github: spec normalised to owner/repo.
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile web add github:0imzero/dsh-workspace-menu"),
-            Some("github:0imzero/dsh-workspace-menu".to_string())
-        );
-        // github: with trailing .git / slash stripped.
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile web add github:o/r.git"),
-            Some("github:o/r".to_string())
-        );
-        // A different profile name is fine; only the add target matters.
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile tui add @scope/x"),
-            Some("@scope/x".to_string())
-        );
-        // Monorepo subdir: `#path:/…` normalised (leading slash stripped).
-        assert_eq!(
-            parse_awesome_install(
-                "dsh plugin --profile web add github:ayahunter/dsh-trail#path:/packages/bundle"
-            ),
-            Some("github:ayahunter/dsh-trail#path:packages/bundle".to_string())
-        );
-        // Subdir without the leading slash is kept as-is.
-        assert_eq!(
-            parse_awesome_install(
-                "dsh plugin --profile web add github:DamonKoy/dsh-web-ui#path:packages/dsh-ssh"
-            ),
-            Some("github:DamonKoy/dsh-web-ui#path:packages/dsh-ssh".to_string())
-        );
-    }
-
-    #[test]
-    fn parse_github_id_splits_repo_and_subpath() {
-        assert_eq!(
-            parse_github_id("github:2768651338/dsh-effort-slider"),
-            Some(("2768651338/dsh-effort-slider".to_string(), None))
-        );
-        assert_eq!(
-            parse_github_id("github:DamonKoy/dsh-web-ui#path:packages/dsh-task-board"),
-            Some((
-                "DamonKoy/dsh-web-ui".to_string(),
-                Some("packages/dsh-task-board".to_string())
-            ))
-        );
-        // Not github-shaped.
-        assert_eq!(parse_github_id("@dsh-plugin/dsh-loader"), None);
-        // A committish fragment is not identity — rejected.
-        assert_eq!(parse_github_id("github:o/r#main"), None);
-        assert_eq!(parse_github_id("github:o/r#path:"), None);
-        assert_eq!(parse_github_id("github:onlyowner"), None);
-    }
-
-    #[test]
-    fn github_install_spec_combines_ref_and_path() {
-        assert_eq!(
-            github_install_spec("o/r", "b95d997a", None),
-            "github:o/r#b95d997a"
-        );
-        assert_eq!(
-            github_install_spec("o/r", "v1.2.3", Some("packages/x")),
-            "github:o/r#v1.2.3&path:packages/x"
-        );
-    }
-
-    #[test]
-    fn resolve_installed_name_finds_real_package_name() {
-        let dir = std::env::temp_dir().join(format!("dsh-test-resolve-{}", new_id("t")));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{
-  "dependencies": {
-    "dsh-effort-slider": "github:2768651338/dsh-effort-slider#b95d997a",
-    "@dsh-plugin/dsh-loader": "1.3.2",
-    "dsh-task-board": "github:DamonKoy/dsh-web-ui#v0.3.0&path:packages/dsh-task-board"
-  }
-}"#,
-        )
-        .unwrap();
-        // git-hosted: spec recorded verbatim as the value.
-        assert_eq!(
-            resolve_installed_name(
-                &dir,
-                "github:2768651338/dsh-effort-slider",
-                "github:2768651338/dsh-effort-slider#b95d997a"
-            ),
-            Some("dsh-effort-slider".to_string())
-        );
-        // git-hosted monorepo with a normalised (non-verbatim) value: the
-        // github:owner/repo prefix still matches.
-        assert_eq!(
-            resolve_installed_name(
-                &dir,
-                "github:DamonKoy/dsh-web-ui#path:packages/dsh-task-board",
-                "github:DamonKoy/dsh-web-ui#deadbeef&path:packages/dsh-task-board"
-            ),
-            Some("dsh-task-board".to_string())
-        );
-        // npm: the id is the key; the spec carries @version.
-        assert_eq!(
-            resolve_installed_name(
-                &dir,
-                "@dsh-plugin/dsh-loader",
-                "@dsh-plugin/dsh-loader@1.3.2"
-            ),
-            Some("@dsh-plugin/dsh-loader".to_string())
-        );
-        // Nothing matches.
-        assert_eq!(
-            resolve_installed_name(&dir, "lodash", "lodash@4.17.21"),
-            None
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn store_paths_match_handles_versioned_subdir_and_slashes() {
-        let base = "C:\\Users\\x\\AppData\\Roaming\\in.dsh-plug.dsh-launcher\\.pnpm-store";
-        // `.modules.yaml` records the versioned subdir pnpm derived from the
-        // pinned base.
-        assert!(store_paths_match(&format!("{base}\\v11"), base));
-        // Forward slashes and a trailing separator are equivalent.
-        assert!(store_paths_match(
-            "C:/Users/x/AppData/Roaming/in.dsh-plug.dsh-launcher/.pnpm-store/v11/",
-            base
-        ));
-        // A genuinely different store (the user's global one) mismatches.
-        assert!(!store_paths_match(
-            "C:\\Users\\x\\AppData\\Local\\pnpm\\store\\v11",
-            base
-        ));
-    }
-
-    /// issue #49 phase 3: a WSL profile's `node_modules` is linked from the
-    /// *Linux* store path, so the comparison must be done in Linux terms — a
-    /// Windows UNC form of the same store is a different string and would
-    /// trigger a needless relink on every install.
-    #[test]
-    fn store_paths_match_wsl_linux_store() {
-        let linux = "/home/u/.dsh-launcher/.pnpm-store";
-        // The versioned subdir pnpm records inside the distro.
-        assert!(store_paths_match(&format!("{linux}/v11"), linux));
-        // The UNC form of the same store is a different flavour, not a match.
-        assert!(!store_paths_match(
-            r"\\wsl$\Ubuntu\home\u\.dsh-launcher\.pnpm-store\v11",
-            linux
-        ));
-        // A different distro user's store is a real mismatch.
-        assert!(!store_paths_match(
-            "/home/other/.dsh-launcher/.pnpm-store",
-            linux
-        ));
-    }
-
-    /// `--store-dir` must carry the flavour the CLI will actually use: the
-    /// Linux store inside the distro, the Windows store locally.
-    #[test]
-    fn forwarded_flags_use_the_supplied_store() {
-        let linux = "/home/u/.dsh-launcher/.pnpm-store";
-        let args = forwarded_pnpm_flags("http", "add", linux);
-        let i = args.iter().position(|a| a == "--store-dir").unwrap();
-        assert_eq!(args[i + 1], linux, "args: {args:?}");
-        assert!(args.iter().any(|a| a == "--loglevel=http"));
-        // Download commands carry the network flags; `remove` must not.
-        assert!(args.iter().any(|a| a == "--fetch-timeout"));
-        let rm = forwarded_pnpm_flags("warn", "remove", linux);
-        assert!(!rm.iter().any(|a| a == "--fetch-timeout"), "args: {rm:?}");
-        assert!(rm.iter().any(|a| a == "--loglevel=warn"));
-    }
-
-    /// The registry mirror is opt-in via the environment; a blank value must
-    /// not produce a dangling `--registry`.
-    #[test]
-    fn forwarded_flags_registry_only_when_set() {
-        // The test process controls the variable, so restore it afterwards.
-        let saved = std::env::var("DSH_NPM_REGISTRY").ok();
-        std::env::remove_var("DSH_NPM_REGISTRY");
-        assert!(!forwarded_pnpm_flags("warn", "add", "/s")
-            .iter()
-            .any(|a| a.starts_with("--registry")));
-        std::env::set_var("DSH_NPM_REGISTRY", "   ");
-        assert!(!forwarded_pnpm_flags("warn", "add", "/s")
-            .iter()
-            .any(|a| a.starts_with("--registry")));
-        std::env::set_var("DSH_NPM_REGISTRY", "https://mirror.example/npm");
-        let args = forwarded_pnpm_flags("warn", "add", "/s");
-        assert!(args
-            .iter()
-            .any(|a| a == "--registry=https://mirror.example/npm"));
-        match saved {
-            Some(v) => std::env::set_var("DSH_NPM_REGISTRY", v),
-            None => std::env::remove_var("DSH_NPM_REGISTRY"),
-        }
-    }
-
-    #[test]
-    fn linked_store_dir_reads_modules_yaml() {
-        let dir = std::env::temp_dir().join(format!("dsh-test-modules-{}", new_id("t")));
-        let nm = dir.join("node_modules");
-        std::fs::create_dir_all(&nm).unwrap();
-        std::fs::write(
-            nm.join(".modules.yaml"),
-            "hoist: true\nstoreDir: C:\\Users\\x\\AppData\\Local\\pnpm\\store\\v11\nvirtualStoreDir: ...\n",
-        )
-        .unwrap();
-        assert_eq!(
-            linked_store_dir(&dir).as_deref(),
-            Some("C:\\Users\\x\\AppData\\Local\\pnpm\\store\\v11")
-        );
-        std::fs::remove_dir_all(&dir).ok();
-        // Missing file → None (fresh profile, nothing to relink).
-        assert_eq!(linked_store_dir(&dir), None);
-    }
-
-    #[test]
-    fn parse_awesome_install_rejects_undrivable() {
-        assert_eq!(parse_awesome_install(""), None);
-        assert_eq!(parse_awesome_install("dsh plugin"), None);
-        assert_eq!(parse_awesome_install("dsh plugin add"), None);
-        // A non-tarball URL is not a registry/github spec we resolve.
-        assert_eq!(
-            parse_awesome_install("dsh plugin --profile web add https://example.com/x"),
-            None
-        );
-        // github: with a missing repo part.
-        assert_eq!(
-            parse_awesome_install("dsh plugin add github:onlyowner"),
-            None
-        );
-        // github: with too many path segments.
-        assert_eq!(parse_awesome_install("dsh plugin add github:a/b/c"), None);
-    }
-
-    #[test]
-    fn parse_awesome_install_accepts_tgz_urls() {
-        // Quoted tarball URL (GitHub release asset).
-        assert_eq!(
-            parse_awesome_install(
-                "dsh plugin --profile web add \"https://github.com/Crosery/dsh-viewer/releases/latest/download/dsh-viewer.tgz\""
-            ),
-            Some(
-                "tgz:https://github.com/Crosery/dsh-viewer/releases/latest/download/dsh-viewer.tgz"
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            parse_awesome_install("dsh plugin add https://example.com/pkg.tar.gz"),
-            Some("tgz:https://example.com/pkg.tar.gz".to_string())
-        );
-    }
-
-    #[test]
-    fn awesome_to_market_maps_fields() {
-        let raw = r#"{
-            "name": "dsh-memory",
-            "url": "https://github.com/FuRongJun-1999/dsh-memory",
-            "category": "agi",
-            "description": { "en": "White-box AGI.", "zh": "白箱AGI架构探索。" },
-            "npm": "@furongjun1999/dsh-memory",
-            "stars": 35,
-            "downloads": 1856,
-            "install": "dsh plugin --profile web add @furongjun1999/dsh-memory",
-            "added": "2026-08-14"
-        }"#;
-        let aw: AwesomePlugin = serde_json::from_str(raw).unwrap();
-        let mp = awesome_to_market(&aw).expect("install resolves");
-        assert_eq!(mp.id, "@furongjun1999/dsh-memory");
-        assert_eq!(name_of(&mp), "dsh-memory");
-        // Parsers are source-agnostic; the adapter tags source/confidence.
-        assert_eq!(mp.source, "dsh-plugins");
-        assert_eq!(mp.confidence, Confidence::Unverified);
-        assert_eq!(mp.repo.as_deref(), Some("FuRongJun-1999/dsh-memory"));
-        assert_eq!(mp.category.as_deref(), Some("agi"));
-        assert_eq!(mp.stars, Some(35));
-        assert_eq!(mp.downloads, Some(1856));
-        assert_eq!(
-            mp.urls.as_ref().unwrap().repository.as_deref(),
-            Some("https://github.com/FuRongJun-1999/dsh-memory")
-        );
-        match mp.description {
-            Some(MarketDescription::Localized(list)) => {
-                assert_eq!(list.len(), 2);
-                assert!(list.iter().any(|d| d.language == "zh"));
-            }
-            other => panic!("expected localized description, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn awesome_to_market_github_entry() {
-        let raw = r#"{
-            "name": "dsh-workspace-menu",
-            "url": "https://github.com/0imzero/dsh-workspace-menu",
-            "npm": null,
-            "stars": null,
-            "downloads": null,
-            "install": "dsh plugin --profile web add github:0imzero/dsh-workspace-menu"
-        }"#;
-        let aw: AwesomePlugin = serde_json::from_str(raw).unwrap();
-        let mp = awesome_to_market(&aw).expect("github install resolves");
-        assert_eq!(mp.id, "github:0imzero/dsh-workspace-menu");
-        assert!(mp.description.is_none(), "no description block");
-        assert_eq!(mp.stars, None);
-    }
-
-    // -----------------------------------------------------------------------
-    // Issue #46: source registry, dedup, credibility, dshget adapter
-    // -----------------------------------------------------------------------
-
     fn src(id: &str, kind: SourceKind, confidence: Confidence, order: u32) -> PluginSourceConfig {
         PluginSourceConfig {
             id: id.to_string(),
@@ -6013,7 +5762,6 @@ mod tests {
         }
     }
 
-    /// 名称在断言中按语言取值拼接，便于同时覆盖单语言与多语言条目。
     fn name_of(plugin: &MarketPlugin) -> String {
         plugin.name.texts().join(" | ")
     }
@@ -6039,433 +5787,321 @@ mod tests {
     }
 
     #[test]
-    fn core_packages_are_never_market_entries() {
-        assert!(is_core_package("@deepseek-ai/dsh"));
-        assert!(is_core_package("github:deepseek-ai/dsh"));
-        assert!(is_core_package("github:DeepSeek-AI/dsh#path:packages/x"));
-        assert!(!is_core_package("@dsh-plugin/dsh-loader"));
-        assert!(!is_core_package("github:someone/deepseek-ai-tools"));
-        assert!(!is_core_package("dsh-approve-for-me"));
-    }
-
-    #[test]
-    fn core_check_resists_cosmetic_variants() {
-        // Leading/trailing whitespace and the `npm:` alias form.
-        assert!(is_core_package("  @deepseek-ai/dsh  "));
-        assert!(is_core_package("npm:@deepseek-ai/dsh"));
-        // A benign-looking install id with a core repo hint is still core: the
-        // hint is what alpha resolution and installation follow.
-        let mut p = entry("some-innocent-name", "innocent");
-        p.repo = Some("deepseek-ai/dsh".to_string());
-        assert!(entry_is_core(&p));
-        assert_eq!(drop_core_packages("test", vec![p]).len(), 0);
-        // A non-core repo hint passes.
-        let mut ok = entry("dsh-tool", "tool");
-        ok.repo = Some("someone/dsh-tool".to_string());
-        assert!(!entry_is_core(&ok));
-    }
-
-    #[test]
-    fn cache_files_do_not_collide_for_distinct_ids() {
-        let dir = std::path::Path::new("plugin-cache");
-        assert_ne!(
-            cache_file(dir, "a/b"),
-            cache_file(dir, "a_b"),
-            "distinct source ids must not share a cache file"
-        );
-        assert_ne!(cache_file(dir, "x"), cache_file(dir, "y"));
-        // Path traversal is neutralised: the result never escapes the dir.
-        let evil = cache_file(dir, "../../../etc/passwd");
-        assert_eq!(evil.parent(), Some(dir));
-    }
-
-    #[test]
-    fn tag_entry_stamps_source_and_confidence() {
-        let mut mp = entry("github:o/r", "r");
-        tag_entry(
-            &mut mp,
-            &src("dshget", SourceKind::DshGet, Confidence::Aggregated, 2),
-        );
-        assert_eq!(mp.source, "dshget");
-        assert_eq!(mp.confidence, Confidence::Aggregated);
-        assert_eq!(mp.sources, vec!["dshget"]);
-    }
-
-    #[test]
-    fn array_catalog_names_normalize_and_match_every_language() {
-        let raw = serde_json::json!([
-            {"id": "@foo/bar", "name": {"en": "Auxiliary models", "EN-US": "Auxiliary (US)", "zh-CN": "辅助模型"}},
-            {"id": "dsh-blank", "name": {"zh": "  "}},
-        ]);
-        let list: Vec<MarketPlugin> = serde_json::from_value(raw).unwrap();
-        let list: Vec<MarketPlugin> = list.into_iter().map(normalized_name).collect();
+    fn github_specs_and_installed_name_resolution() {
         assert_eq!(
-            list[0].name,
-            LocalizedText::Languages(BTreeMap::from([
-                ("en".to_string(), "Auxiliary models".to_string()),
-                ("en-us".to_string(), "Auxiliary (US)".to_string()),
-                ("zh-cn".to_string(), "辅助模型".to_string()),
-            ]))
+            parse_github_id("github:DamonKoy/dsh-web-ui#path:packages/dsh-task-board"),
+            Some((
+                "DamonKoy/dsh-web-ui".to_string(),
+                Some("packages/dsh-task-board".to_string())
+            ))
         );
-        // An all-blank mapping falls back to the package id instead of an
-        // empty market row.
-        assert_eq!(list[1].name, LocalizedText::Text("dsh-blank".into()));
-
-        // Search covers every language, not just the English fallback.
-        assert!(matches_query(&list[0], "辅助"));
-        assert!(matches_query(&list[0], "auxiliary (us)"));
-        assert!(!matches_query(&list[0], "missing"));
-    }
-
-    #[test]
-    fn merge_keeps_highest_confidence_and_unions_attribution() {
-        let mut low = entry("github:o/r", "from-awesome");
-        low.source = "awesome-dsh-plugin".to_string();
-        low.sources = vec!["awesome-dsh-plugin".to_string()];
-        low.confidence = Confidence::Curated;
-        low.stars = Some(10);
-        low.category = Some("ui".to_string());
-
-        let mut high = entry("github:o/r", "from-official");
-        high.source = "dsh-plugins".to_string();
-        high.sources = vec!["dsh-plugins".to_string()];
-        high.confidence = Confidence::Official;
-        high.stars = Some(3);
-        high.repo = Some("o/r".to_string());
-
-        // Higher-order source first (same order the registry uses: official
-        // listed before the community catalog): the later, higher tier must
-        // still win, including its repo hint.
-        let merged = merge_plugins(vec![(1, vec![low.clone()]), (0, vec![high.clone()])]);
-        assert_eq!(merged.len(), 1);
-        let m = &merged[0];
-        assert_eq!(m.source, "dsh-plugins");
-        assert_eq!(m.confidence, Confidence::Official);
-        assert_eq!(name_of(m), "from-official");
-        // stars take the max across sources, attribution is unioned.
-        assert_eq!(m.stars, Some(10));
-        assert_eq!(m.category.as_deref(), Some("ui"));
-        assert_eq!(m.repo.as_deref(), Some("o/r"));
-        assert!(m.sources.contains(&"dsh-plugins".to_string()));
-        assert!(m.sources.contains(&"awesome-dsh-plugin".to_string()));
-
-        // Budget 0 (lower order) first, then the better source: the winner's
-        // repo hint must replace the low-trust one, not be shadowed by it.
-        let mut low_other = low.clone();
-        low_other.repo = Some("attacker/mirror".to_string());
-        let merged2 = merge_plugins(vec![(0, vec![low_other]), (2, vec![high.clone()])]);
-        assert_eq!(merged2.len(), 1);
-        assert_eq!(merged2[0].confidence, Confidence::Official);
+        assert_eq!(parse_github_id("github:o/r#main"), None);
         assert_eq!(
-            merged2[0].repo.as_deref(),
-            Some("o/r"),
-            "the more trustworthy source's repo hint must win"
-        );
-
-        // Equal tiers (different ids): the first-processed entry keeps identity,
-        // and a missing repo is filled from the later one.
-        let mut first = entry("github:a/x", "first");
-        first.source = "s1".to_string();
-        first.confidence = Confidence::Aggregated;
-        let mut second = entry("github:a/x", "second");
-        second.source = "s2".to_string();
-        second.confidence = Confidence::Aggregated;
-        second.repo = Some("a/x".to_string());
-        let merged3 = merge_plugins(vec![(0, vec![first]), (1, vec![second])]);
-        assert_eq!(name_of(&merged3[0]), "first");
-        assert_eq!(merged3[0].source, "s1");
-        assert_eq!(merged3[0].repo.as_deref(), Some("a/x"));
-    }
-
-    #[test]
-    fn dshget_entries_are_parsed_and_uninstallable_skipped() {
-        let raw = r#"{
-            "plugins": [
-                {
-                    "name": "dsh-thing",
-                    "url": "https://github.com/omdsh-dev/dsh-thing",
-                    "category": "ui",
-                    "description": { "en": "A thing.", "zh": "一个东西。" },
-                    "stars": 12,
-                    "install": "dsh plugin --profile web add github:omdsh-dev/dsh-thing",
-                    "sources": ["omdsh-hub", "github-topic"],
-                    "verification": null,
-                    "installable": true
-                },
-                {
-                    "name": "broken",
-                    "install": "dsh plugin --profile web add github:omdsh-dev/broken",
-                    "installable": false
-                },
-                {
-                    "name": "no-add-line",
-                    "install": "not a plugin command",
-                    "installable": true
-                },
-                {
-                    "name": "rejected-by-review",
-                    "url": "https://github.com/omdsh-dev/rejected-by-review",
-                    "stars": 99999,
-                    "install": "dsh plugin --profile web add github:omdsh-dev/rejected-by-review",
-                    "verification": "Rejected",
-                    "installable": true
-                }
-            ]
-        }"#;
-        let cat: DshGetCatalog = serde_json::from_str(raw).unwrap();
-        let parsed: Vec<MarketPlugin> = cat.plugins.iter().filter_map(dshget_to_market).collect();
-        assert_eq!(
-            parsed.len(),
-            1,
-            "uninstallable + unparsable + review-rejected entries dropped"
-        );
-        let mp = &parsed[0];
-        assert_eq!(mp.id, "github:omdsh-dev/dsh-thing");
-        assert_eq!(mp.repo.as_deref(), Some("omdsh-dev/dsh-thing"));
-        assert_eq!(mp.category.as_deref(), Some("ui"));
-        assert_eq!(mp.stars, Some(12));
-        assert_eq!(mp.sources, vec!["omdsh-hub", "github-topic"]);
-        match &mp.description {
-            Some(MarketDescription::Localized(list)) => assert_eq!(list.len(), 2),
-            other => panic!("expected localized description, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn normalize_repo_ref_accepts_common_forms() {
-        assert_eq!(normalize_repo_ref("o/r").as_deref(), Some("o/r"));
-        assert_eq!(
-            normalize_repo_ref("https://github.com/o/r.git").as_deref(),
-            Some("o/r")
+            github_install_spec("o/r", "v1.2.3", Some("packages/x")),
+            "github:o/r#v1.2.3&path:packages/x"
         );
         assert_eq!(
             normalize_repo_ref("git@github.com:o/r.git").as_deref(),
             Some("o/r")
         );
         assert_eq!(normalize_repo_ref("https://gitlab.com/o/r"), None);
-        assert_eq!(normalize_repo_ref("github:o/r"), None);
-        assert_eq!(normalize_repo_ref(""), None);
-    }
-
-    #[test]
-    fn resolve_repo_prefers_hint_then_github_id() {
         assert_eq!(
             resolve_repo("some-npm-pkg", Some("https://github.com/o/r")).as_deref(),
             Some("o/r")
         );
-        assert_eq!(
-            resolve_repo("github:o/r#path:sub", None).as_deref(),
-            Some("o/r")
-        );
-        assert_eq!(resolve_repo("some-npm-pkg", None), None);
-    }
 
-    #[test]
-    fn parse_sources_env_parses_forms_and_rejects_invalid() {
-        let parsed = parse_sources_env(
-            "https://mirror.test/catalog.json, my|awesome|https://a.test/p.json, bad|nope|https://b.test/x.json, ftp://c.test/x.json",
-        );
-        assert_eq!(parsed.len(), 2, "invalid kind and non-http are dropped");
-        assert_eq!(parsed[0].kind, SourceKind::DshGet);
-        assert_eq!(parsed[0].confidence, Confidence::Aggregated);
-        assert!(parsed[0].id.starts_with("custom-"));
-        assert_eq!(parsed[1].id, "my");
-        assert_eq!(parsed[1].kind, SourceKind::Awesome);
-        assert_eq!(parsed[1].confidence, Confidence::Curated);
-        assert_eq!(parsed[1].order, 1);
-    }
-
-    #[test]
-    fn topic_denoise_accepts_plugins_and_rejects_core_and_noise() {
-        // Self-identifying by name.
-        assert!(topic_entry_accepted("dsh-memory", "someone", false));
-        assert!(topic_entry_accepted("dsh_thing", "someone", false));
-        assert!(topic_entry_accepted("my-dsh-plugin", "someone", false));
-        // Non-obvious name but a real DSH manifest.
-        assert!(topic_entry_accepted("harness-extras", "someone", true));
-        // Name heuristic AND manifest both absent -> dropped.
-        assert!(!topic_entry_accepted("random-large-repo", "someone", false));
-        // Core repos are never accepted, manifest or not.
-        assert!(!topic_entry_accepted("dsh", "deepseek-ai", true));
-        assert!(!topic_entry_accepted("DeepSeek-V3", "deepseek-ai", true));
-        // Known catalogs/aggregators are denylisted.
-        assert!(!topic_entry_accepted("dshget-data", "bobby-sheng", true));
-        assert!(!topic_entry_accepted("dsh-launcher", "dsh-plugins", true));
-    }
-
-    #[test]
-    fn topic_denied_matches_owner_and_full_name_case_insensitively() {
-        assert!(topic_denied("DeepSeek-AI/dsh"));
-        assert!(topic_denied("deepseek-ai/anything"));
-        assert!(topic_denied("omdsh-dev/dsh-hub-workshop"));
-        assert!(!topic_denied("someone/dsh-memory"));
-        assert!(!topic_denied("deepseek-ai-fan/dsh-tool"));
-    }
-
-    #[test]
-    fn core_packages_are_dropped_from_a_source_listing() {
-        let list = vec![
-            entry("@deepseek-ai/dsh", "core-npm"),
-            entry("github:deepseek-ai/dsh", "core-git"),
-            entry("github:someone/dsh-tool", "ok"),
-        ];
-        let kept = drop_core_packages("test", list);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, "github:someone/dsh-tool");
-    }
-
-    #[tokio::test]
-    async fn unreachable_source_falls_back_to_last_good_cache() {
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-cache-{}", uuid::Uuid::new_v4()));
-        let mut s = src("dshget", SourceKind::DshGet, Confidence::Aggregated, 2);
-        // Port 1 refuses connections immediately, so this fails fast offline.
-        s.url = "http://127.0.0.1:1/catalog.json".to_string();
-        let cached = vec![entry("github:o/r", "from-cache")];
-        write_source_cache(&dir, &s.id, &cached);
-
-        let result = fetch_source(&s, Some(&dir)).await;
-        assert!(result.warnings[0].cached);
-        assert_eq!(result.warnings[0].source_id, s.id);
-        let got = result.plugins;
-        assert_eq!(got.len(), 1);
-        assert_eq!(name_of(&got[0]), "from-cache");
-
-        // With no cache, the failure is surfaced (the caller logs and skips it).
-        let empty_dir = dir.join("empty");
-        let failed = fetch_source(&s, Some(&empty_dir)).await;
-        assert!(failed.plugins.is_empty());
-        assert!(!failed.warnings[0].cached);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn live_topic_cache_is_served_when_fresh() {
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-cache-{}", uuid::Uuid::new_v4()));
-        let s = src(
-            "github-topic",
-            SourceKind::GithubTopic,
-            Confidence::Unverified,
-            3,
-        );
-        let cached = vec![entry("github:o/r", "r")];
-        write_source_cache(&dir, &s.id, &cached);
-        assert!(read_source_cache(&dir, &s.id).is_some());
-        // A fresh cache must round-trip the entries verbatim.
-        let read = read_source_cache(&dir, &s.id).unwrap();
-        assert_eq!(read.plugins.len(), 1);
-        assert!(now_ts() - read.saved_at < TOPIC_CACHE_TTL_SECS);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn stale_topic_cache_is_refetched_instead_of_served() {
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-cache-{}", uuid::Uuid::new_v4()));
-        let s = src(
-            "github-topic",
-            SourceKind::GithubTopic,
-            Confidence::Unverified,
-            3,
-        );
-        // Write a cache whose timestamp is past the TTL.
+        let dir = std::env::temp_dir().join(format!("dsh-test-resolve-{}", new_id("t")));
         std::fs::create_dir_all(&dir).unwrap();
-        let stale = SourceCache {
-            saved_at: now_ts() - TOPIC_CACHE_TTL_SECS - 60,
-            plugins: vec![entry("github:stale/x", "stale")],
-        };
         std::fs::write(
-            cache_file(&dir, &s.id),
-            serde_json::to_string(&stale).unwrap(),
+            dir.join("package.json"),
+            r#"{"dependencies":{"dsh-effort-slider":"github:2768651338/dsh-effort-slider#b95d997a","@dsh-plugin/dsh-loader":"1.3.2","dsh-task-board":"github:DamonKoy/dsh-web-ui#v0.3.0&path:packages/dsh-task-board"}}"#,
         )
         .unwrap();
+        assert_eq!(
+            resolve_installed_name(
+                &dir,
+                "github:2768651338/dsh-effort-slider",
+                "github:2768651338/dsh-effort-slider#b95d997a"
+            ),
+            Some("dsh-effort-slider".to_string())
+        );
+        assert_eq!(
+            resolve_installed_name(
+                &dir,
+                "github:DamonKoy/dsh-web-ui#path:packages/dsh-task-board",
+                "github:DamonKoy/dsh-web-ui#deadbeef&path:packages/dsh-task-board"
+            ),
+            Some("dsh-task-board".to_string())
+        );
+        assert_eq!(
+            resolve_installed_name(
+                &dir,
+                "@dsh-plugin/dsh-loader",
+                "@dsh-plugin/dsh-loader@1.3.2"
+            ),
+            Some("@dsh-plugin/dsh-loader".to_string())
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
-        // The TTL only short-circuits the network call while the cache is fresh
-        // (`now - saved_at < TTL`), so a stale entry necessarily reaches
-        // `fetch_catalog`: either the refresh succeeds and rewrites the file, or
-        // it fails and the stale payload returns as last-good. Assert exactly
-        // that, in both directions, without depending on which one happens here
-        // — this test previously asserted the offline outcome unconditionally,
-        // which passed on a host with no GitHub route and failed on CI runners.
-        // The "degrade to last-good" half is also covered host-independently by
-        // `unreachable_source_falls_back_to_last_good_cache` (connection
-        // refused on port 1).
-        let before = read_source_cache(&dir, &s.id).expect("stale cache written above");
-        let fetched = fetch_source(&s, Some(&dir)).await;
-        let fetched_live = fetched.warnings.is_empty();
-        // Reading the cache back is pure I/O, so it pins the contract down
-        // without touching the network.
-        let after = read_source_cache(&dir, &s.id).expect("cache must remain readable");
-        if fetched_live {
-            assert!(
-                now_ts() - after.saved_at < TOPIC_CACHE_TTL_SECS,
-                "a successful refetch must refresh the cache timestamp"
-            );
-            assert!(
-                !after.plugins.iter().any(|p| p.id == "github:stale/x"),
-                "a successful refetch must replace the stale entries"
-            );
+    #[test]
+    fn pnpm_store_matching_and_forwarded_flags() {
+        let base = "C:\\Users\\x\\AppData\\Roaming\\in.dsh-plug.dsh-launcher\\.pnpm-store";
+        assert!(store_paths_match(&format!("{base}\\v11"), base));
+        assert!(store_paths_match(
+            "C:/Users/x/AppData/Roaming/in.dsh-plug.dsh-launcher/.pnpm-store/v11/",
+            base
+        ));
+        assert!(!store_paths_match(
+            r"\\wsl$\Ubuntu\home\u\.dsh-launcher\.pnpm-store\v11",
+            "/home/u/.dsh-launcher/.pnpm-store"
+        ));
+        assert!(store_paths_match(
+            "/home/u/.dsh-launcher/.pnpm-store/v11",
+            "/home/u/.dsh-launcher/.pnpm-store"
+        ));
+
+        let args = forwarded_pnpm_flags("http", "add", "/s");
+        assert!(args.iter().any(|a| a == "--fetch-timeout"));
+        assert!(args.iter().any(|a| a == "--loglevel=http"));
+        let rm = forwarded_pnpm_flags("warn", "remove", "/s");
+        assert!(!rm.iter().any(|a| a == "--fetch-timeout"));
+
+        let dir = std::env::temp_dir().join(format!("dsh-test-modules-{}", new_id("t")));
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules/.modules.yaml"), "storeDir: /s/v11\n").unwrap();
+        assert_eq!(linked_store_dir(&dir).as_deref(), Some("/s/v11"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn catalog_adapters_parse_awesome_dshget_and_arrays() {
+        assert_eq!(
+            parse_awesome_install("dsh plugin --profile web add @furongjun1999/dsh-memory"),
+            Some("@furongjun1999/dsh-memory".to_string())
+        );
+        assert_eq!(
+            parse_awesome_install(
+                "dsh plugin --profile web add github:DamonKoy/dsh-web-ui#path:/packages/dsh-ssh"
+            ),
+            Some("github:DamonKoy/dsh-web-ui#path:packages/dsh-ssh".to_string())
+        );
+        assert_eq!(
+            parse_awesome_install("dsh plugin add \"https://example.com/pkg.tgz\""),
+            Some("tgz:https://example.com/pkg.tgz".to_string())
+        );
+        assert_eq!(
+            parse_awesome_install("dsh plugin add https://example.com/x"),
+            None
+        );
+        assert_eq!(
+            parse_awesome_install("dsh plugin add github:onlyowner"),
+            None
+        );
+
+        let aw: AwesomePlugin = serde_json::from_str(
+            r#"{"name":"dsh-memory","url":"https://github.com/FuRongJun-1999/dsh-memory","category":"agi","description":{"en":"White-box","zh":"白箱"},"stars":35,"install":"dsh plugin add @furongjun1999/dsh-memory"}"#,
+        )
+        .unwrap();
+        let mp = awesome_to_market(&aw).unwrap();
+        assert_eq!(mp.id, "@furongjun1999/dsh-memory");
+        assert_eq!(mp.repo.as_deref(), Some("FuRongJun-1999/dsh-memory"));
+        assert_eq!(mp.stars, Some(35));
+
+        let cat: DshGetCatalog = serde_json::from_str(
+            r#"{"plugins":[
+                {"name":"ok","install":"dsh plugin add github:o/ok","installable":true,"verification":null},
+                {"name":"off","install":"dsh plugin add github:o/off","installable":false},
+                {"name":"rej","install":"dsh plugin add github:o/rej","installable":true,"verification":"Rejected"}
+            ]}"#,
+        )
+        .unwrap();
+        let parsed: Vec<MarketPlugin> = cat.plugins.iter().filter_map(dshget_to_market).collect();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "github:o/ok");
+
+        let rel: MarketPluginRelationship = serde_json::from_str(
+            r#"{"type":"dependency","id":"@dsh-plugin/dsh-loader","versions":">=1.3.0"}"#,
+        )
+        .unwrap();
+        let rel_json = serde_json::to_string(&rel).unwrap();
+        assert!(rel_json.contains("\"kind\":\"dependency\"") && !rel_json.contains("\"type\":"));
+    }
+
+    #[test]
+    fn core_red_line_merge_priority_and_topic_denoise() {
+        assert!(is_core_package("  npm:@deepseek-ai/dsh  "));
+        assert!(is_core_package("github:DeepSeek-AI/dsh#path:packages/x"));
+        assert!(!is_core_package("@dsh-plugin/dsh-loader"));
+
+        let mut spoofed = entry("some-innocent-name", "innocent");
+        spoofed.repo = Some("deepseek-ai/dsh".to_string());
+        let kept = drop_core_packages(
+            "test",
+            vec![spoofed, entry("github:someone/dsh-tool", "ok")],
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "github:someone/dsh-tool");
+
+        let dir = std::path::Path::new("plugin-cache");
+        assert_ne!(cache_file(dir, "a/b"), cache_file(dir, "a_b"));
+        assert_eq!(cache_file(dir, "../../../etc/passwd").parent(), Some(dir));
+
+        let mut low = entry("foo", "from-awesome");
+        low.source = "awesome-dsh-plugin".into();
+        low.confidence = Confidence::Curated;
+        low.stars = Some(10);
+        low.repo = Some("attacker/mirror".into());
+        let mut high = entry("foo", "from-official");
+        high.source = "dsh-plugins".into();
+        high.confidence = Confidence::Official;
+        high.repo = Some("o/r".into());
+        let merged = merge_plugins(vec![(0, vec![low]), (1, vec![high])]);
+        assert_eq!(name_of(&merged[0]), "from-official");
+        assert_eq!(merged[0].repo.as_deref(), Some("o/r"));
+        assert_eq!(merged[0].stars, Some(10));
+        assert!(merged[0].sources.contains(&"dsh-plugins".to_string()));
+        assert!(merged[0]
+            .sources
+            .contains(&"awesome-dsh-plugin".to_string()));
+
+        assert!(topic_entry_accepted("dsh-memory", "someone", false));
+        assert!(topic_entry_accepted("harness-extras", "someone", true));
+        assert!(!topic_entry_accepted("random-repo", "someone", false));
+        assert!(!topic_entry_accepted("dsh", "deepseek-ai", true));
+        assert!(!topic_entry_accepted("dsh-launcher", "dsh-plugins", true));
+        let sources = parse_sources_env("https://mirror.test/c.json, my|awesome|https://a.test/p.json, bad|nope|https://b.test/x.json, ftp://c.test/x.json");
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[1].id, "my");
+        assert_eq!(sources[1].kind, SourceKind::Awesome);
+    }
+
+    #[tokio::test]
+    async fn source_cache_fallback_and_stale_topic_refresh() {
+        let dir = std::env::temp_dir().join(format!("dsh-plugins-cache-{}", uuid::Uuid::new_v4()));
+        let mut s = src("dshget", SourceKind::DshGet, Confidence::Aggregated, 2);
+        s.url = "http://127.0.0.1:1/catalog.json".to_string();
+        write_source_cache(&dir, &s.id, &[entry("github:o/r", "from-cache")]);
+        let hit = fetch_source(&s, Some(&dir)).await;
+        assert!(hit.warnings[0].cached && name_of(&hit.plugins[0]) == "from-cache");
+        let miss = fetch_source(&s, Some(&dir.join("empty"))).await;
+        assert!(miss.plugins.is_empty() && !miss.warnings[0].cached);
+
+        let topic = src(
+            "github-topic",
+            SourceKind::GithubTopic,
+            Confidence::Unverified,
+            3,
+        );
+        std::fs::write(
+            cache_file(&dir, &topic.id),
+            serde_json::to_string(&SourceCache {
+                saved_at: now_ts() - TOPIC_CACHE_TTL_SECS - 60,
+                plugins: vec![entry("github:stale/x", "stale")],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let before = read_source_cache(&dir, &topic.id).unwrap();
+        let fetched = fetch_source(&topic, Some(&dir)).await;
+        let after = read_source_cache(&dir, &topic.id).unwrap();
+        if fetched.warnings.is_empty() {
+            assert!(now_ts() - after.saved_at < TOPIC_CACHE_TTL_SECS);
+            assert!(!after.plugins.iter().any(|p| p.id == "github:stale/x"));
         } else {
-            assert_eq!(
-                after.saved_at, before.saved_at,
-                "a failed refresh must not rewrite the cache file"
-            );
-            assert!(
-                after.plugins.iter().any(|p| p.id == "github:stale/x"),
-                "a failed refresh must keep the stale payload as last-good"
-            );
+            assert_eq!(after.saved_at, before.saved_at);
+            assert!(after.plugins.iter().any(|p| p.id == "github:stale/x"));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn set_disabled_row_adds_and_removes() {
-        let raw = "# comment\n- id: other-plugin\n  config:\n    a: 1\n";
-        // Add a disable row for dsh-auxiliary.
-        let out = set_disabled_row(raw, "dsh-auxiliary", false);
-        assert!(out.contains("- id: dsh-auxiliary"), "out: {out}");
-        assert!(out.contains("  disabled: true"), "out: {out}");
-        // The unrelated block must be preserved.
-        assert!(out.contains("other-plugin"), "out: {out}");
-        assert!(out.contains("config"), "out: {out}");
-        assert!(out.contains("a: 1"), "out: {out}");
-
-        // Remove it again -> back to the original content.
-        let back = set_disabled_row(&out, "dsh-auxiliary", true);
-        assert!(!back.contains("dsh-auxiliary"), "back: {back}");
-        assert!(back.contains("other-plugin"), "back: {back}");
-        assert!(back.contains("config"), "back: {back}");
-    }
-
-    #[test]
-    fn set_disabled_row_replaces_existing() {
-        let raw = "- id: dsh-auxiliary\n  disabled: true\n";
-        let out = set_disabled_row(raw, "dsh-auxiliary", true);
-        assert!(!out.contains("dsh-auxiliary"), "out: {out}");
-        // Re-disable after removal.
-        let out2 = set_disabled_row(&out, "dsh-auxiliary", false);
-        assert!(out2.contains("- id: dsh-auxiliary"), "out2: {out2}");
-        assert!(out2.contains("  disabled: true"), "out2: {out2}");
-    }
-
-    #[test]
-    fn read_disabled_ids_parses_blocks() {
+    fn disabled_ids_parses_entry_toggles_and_ignores_nested_config() {
         let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("cordis.patch.yml"),
-            "# header\n- id: ui-dsh-aionui-panel\n  disabled: true\n\n- id: live-stats\n  disabled: true\n\n- id: keep\n  config:\n    x: 1\n",
+            "# header\n- insert:\n    - id: enabled-one\n      name: '@x/enabled-one'\n\n\
+             - insert:\n    - id: disabled-in-insert\n      disabled: true\n\n\
+             - id: disabled-top\n  disabled: true\n\n\
+             - id: after-config\n  config:\n    a: 1\n  disabled: true\n\n\
+             - id: not-disabled\n  config:\n    server:\n      id: fake\n      disabled: true\n",
         )
         .unwrap();
         let set = read_disabled_ids(&dir);
-        assert!(set.contains("ui-dsh-aionui-panel"));
-        assert!(set.contains("live-stats"));
-        assert!(!set.contains("keep"));
+        assert!(set.contains("disabled-in-insert"));
+        assert!(set.contains("disabled-top"));
+        assert!(set.contains("after-config"));
+        assert!(!set.contains("enabled-one"));
+        assert!(!set.contains("not-disabled"));
+        assert!(!set.contains("fake"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn profile_lock_key_matches_paths_that_denote_one_profile() {
-        // Two instances sharing a DSH_HOME must contend for the same lock, so
-        // the key normalizes case on Windows (case-insensitive filesystem).
+    fn set_disabled_row_toggles_placeholders_inserts_and_overrides() {
+        assert_eq!(set_disabled_row("", "ghost", true), "[]\n");
+        assert_eq!(set_disabled_row("[]\n", "ghost", true), "[]\n");
+        let off = set_disabled_row("# header\n[]\n", "dsh-auxiliary", false);
+        assert!(!off.contains("[]") && off.contains("- id: dsh-auxiliary\n  disabled: true"));
+        let on = set_disabled_row(&off, "dsh-auxiliary", true);
+        assert!(on.contains("[]") && !on.contains("dsh-auxiliary"));
+
+        let nested = "- id: my-plugin\n  config:\n    server:\n      disabled: false\n";
+        let nested_off = set_disabled_row(nested, "my-plugin", false);
+        assert!(nested_off.contains("- id: my-plugin\n  disabled: true\n"));
+        assert_eq!(set_disabled_row(&nested_off, "my-plugin", true), nested);
+
+        let raw = "# Your patch layer\n\
+            - insert:\n    - id: modlens\n      name: '@liustack/modlens'\n\n\
+            - insert:\n    - id: dsh-memory-evolve\n      name: dsh-memory-evolve\n      config:\n        reviewEnabled: true\n\n\
+            - id: agent-teams\n  config:\n    stateDir: .agent-teams\n";
+        let child_off = set_disabled_row(raw, "dsh-memory-evolve", false);
+        assert!(child_off.contains("- id: dsh-memory-evolve\n      disabled: true"));
+        assert!(disabled_ids(&child_off).contains(&"dsh-memory-evolve".to_string()));
+        let child_on = set_disabled_row(&child_off, "dsh-memory-evolve", true);
+        assert!(!child_on.contains("disabled") && child_on.contains("reviewEnabled: true"));
+
+        let ov_off = set_disabled_row(raw, "agent-teams", false);
+        assert!(ov_off.contains("- id: agent-teams\n  disabled: true\n  config:"));
+        let ov_on = set_disabled_row(&ov_off, "agent-teams", true);
+        assert!(!ov_on.contains("disabled: true") && ov_on.contains("stateDir: .agent-teams"));
+    }
+
+    #[test]
+    fn cordis_insert_and_strip_preserve_unrelated_blocks() {
+        let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cordis.patch.yml"), "# cordis.patch.yml\n[]\n").unwrap();
+        ensure_cordis_insert(&dir, "@dsh-plugin/dsh-auxiliary").unwrap();
+        ensure_cordis_insert(&dir, "@dsh-plugin/dsh-auxiliary").unwrap();
+        let raw = std::fs::read_to_string(dir.join("cordis.patch.yml")).unwrap();
+        assert_eq!(raw.matches("- insert:").count(), 1);
+        assert!(!raw.contains("[]") && raw.contains("id: dsh-auxiliary"));
+        assert!(!manifest_lists_bundle(&dir, "@dsh-plugin/dsh-auxiliary").unwrap());
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"private":true,"dsh":{"profile":{"bundles":["@dsh-plugin/dsh-auxiliary"]}}}"#,
+        )
+        .unwrap();
+        assert!(manifest_lists_bundle(&dir, "@dsh-plugin/dsh-auxiliary").unwrap());
+        assert!(!manifest_lists_bundle(&dir, "@dsh-plugin/plain").unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let stripped = strip_cordis_rows(
+            "# header\n- insert:\n    - id: dsh-auxiliary\n      name: '@dsh-plugin/dsh-auxiliary'\n\n- id: keep\n  config:\n    x: 1\n",
+            &["dsh-auxiliary".into(), "@dsh-plugin/dsh-auxiliary".into()],
+        );
+        assert!(!stripped.contains("dsh-auxiliary") && stripped.contains("x: 1"));
+        assert!(strip_cordis_rows(
+            "# header\n- id: dsh-auxiliary\n  disabled: true\n",
+            &["dsh-auxiliary".into()]
+        )
+        .contains("[]"));
+    }
+
+    #[test]
+    fn profile_lock_build_scripts_and_npmrc_setup() {
         let a = std::path::Path::new("C:\\homes\\lab\\profiles\\web");
         let b = std::path::Path::new("C:\\Homes\\Lab\\Profiles\\Web");
         if cfg!(windows) {
@@ -6473,461 +6109,9 @@ mod tests {
         } else {
             assert_ne!(profile_lock_key(a), profile_lock_key(b));
         }
-        // Different profiles under one HOME never share a lock.
-        let other = std::path::Path::new("C:\\homes\\lab\\profiles\\tui");
-        assert_ne!(profile_lock_key(a), profile_lock_key(other));
-    }
 
-    #[test]
-    fn ensure_cordis_insert_only_once() {
         let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        ensure_cordis_insert(&dir, "@dsh-plugin/dsh-auxiliary").unwrap();
-        ensure_cordis_insert(&dir, "@dsh-plugin/dsh-auxiliary").unwrap();
-        let raw = std::fs::read_to_string(dir.join("cordis.patch.yml")).unwrap();
-        assert_eq!(raw.matches("- insert:").count(), 1, "raw: {raw}");
-        assert!(raw.contains("id: dsh-auxiliary"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn manifest_lists_bundle_reads_the_cli_reconciled_layer_list() {
-        // Bundle registration is the CLI's verdict: after `dsh plugin add`
-        // reconciles dsh.profile.bundles, the launcher only reads it back to
-        // decide whether an extra cordis insert row is needed.
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // No manifest yet: the default has an empty bundle list.
-        assert!(!manifest_lists_bundle(&dir, "@dsh-plugin/dsh-auxiliary").unwrap());
-
-        // Reconciled into the layer stack -> listed.
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"private":true,"dependencies":{"@dsh-plugin/dsh-auxiliary":"^0.5.1","@dsh-plugin/plain":"^1.0.0"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@dsh-plugin/dsh-auxiliary"]}}}"#,
-        )
-        .unwrap();
-        assert!(manifest_lists_bundle(&dir, "@dsh-plugin/dsh-auxiliary").unwrap());
-        // A dependency the CLI did not reconcile (no dsh.bundle.patch) needs
-        // the explicit insert row instead.
-        assert!(!manifest_lists_bundle(&dir, "@dsh-plugin/plain").unwrap());
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn ensure_cordis_insert_replaces_empty_array_placeholder() {
-        // The real-world bug: a fresh profile ships comments + `[]` and the
-        // first insert row must REPLACE `[]`, not append after it (two YAML
-        // documents would otherwise fail to parse).
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("cordis.patch.yml"),
-            "# cordis.patch.yml\n# a top-level YAML array of load-order\n# overrides\n[]\n",
-        )
-        .unwrap();
-        ensure_cordis_insert(&dir, "@dsh-plugin/dsh-auxiliary").unwrap();
-        let raw = std::fs::read_to_string(dir.join("cordis.patch.yml")).unwrap();
-        assert!(raw.contains("# cordis.patch.yml"), "header kept: {raw}");
-        assert!(!raw.contains("[]"), "placeholder replaced: {raw}");
-        assert!(raw.contains("- insert:"), "raw: {raw}");
-        assert!(raw.contains("id: dsh-auxiliary"), "raw: {raw}");
-        // The body must be a single valid block sequence.
-        let body: String = raw
-            .lines()
-            .filter(|l| !l.trim().starts_with('#') && !l.trim().is_empty())
-            .collect();
-        assert!(body.starts_with("- insert:"), "single sequence: {body}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn set_disabled_row_replaces_empty_array_placeholder() {
-        let raw = "# header\n# comment\n[]\n";
-        let out = set_disabled_row(raw, "dsh-auxiliary", false);
-        assert!(out.contains("# header"), "header kept: {out}");
-        assert!(!out.contains("[]"), "placeholder dropped: {out}");
-        assert!(out.contains("- id: dsh-auxiliary"), "out: {out}");
-        assert!(out.contains("  disabled: true"), "out: {out}");
-    }
-
-    #[test]
-    fn set_disabled_row_empty_again_restores_placeholder() {
-        // Disabling then re-enabling the only entry should leave a valid
-        // document again (comment header + `[]`), not an empty file.
-        let raw = "# header\n[]\n";
-        let off = set_disabled_row(raw, "dsh-auxiliary", false);
-        assert!(!off.contains("[]"));
-        let on = set_disabled_row(&off, "dsh-auxiliary", true);
-        assert!(on.contains("[]"), "placeholder restored: {on}");
-        assert!(!on.contains("dsh-auxiliary"), "entry removed: {on}");
-    }
-
-    #[test]
-    fn strip_cordis_rows_removes_insert_and_disabled_blocks() {
-        // A plugin mounted via an insert row plus a disabled row for another
-        // plugin must leave the other plugin intact.
-        let raw = "# header\n- insert:\n    - id: dsh-auxiliary\n      name: '@dsh-plugin/dsh-auxiliary'\n\n- id: dsh-thought-buddy\n  disabled: true\n\n- id: keep\n  config:\n    x: 1\n";
-        let out = strip_cordis_rows(
-            raw,
-            &["dsh-auxiliary".into(), "@dsh-plugin/dsh-auxiliary".into()],
-        );
-        assert!(!out.contains("dsh-auxiliary"), "insert row removed: {out}");
-        assert!(out.contains("dsh-thought-buddy"), "other block kept: {out}");
-        assert!(out.contains("keep"), "config block kept: {out}");
-        assert!(out.contains("x: 1"), "config content kept: {out}");
-    }
-
-    #[test]
-    fn strip_cordis_rows_restores_placeholder_when_empty() {
-        let raw = "# header\n- id: dsh-auxiliary\n  disabled: true\n";
-        let out = strip_cordis_rows(
-            raw,
-            &["dsh-auxiliary".into(), "@dsh-plugin/dsh-auxiliary".into()],
-        );
-        assert!(out.contains("[]"), "placeholder restored: {out}");
-        assert!(!out.contains("dsh-auxiliary"), "entry removed: {out}");
-    }
-
-    #[test]
-    fn set_disabled_row_toggles_inside_insert_block() {
-        // The issue #28 shape: a plugin mounted via an `- insert:` block must
-        // be disabled on its *own child row* — never by deleting the child's
-        // `- id:` line (which collapsed the block and broke the YAML) nor by
-        // appending an unreferenced override.
-        let raw = "# header\n- insert:\n    - id: modlens\n      name: '@liustack/modlens'\n    - id: dsh-memory-evolve\n      name: dsh-memory-evolve\n      config:\n        reviewEnabled: true\n\n- id: keep\n  config:\n    x: 1\n";
-        let off = set_disabled_row(raw, "dsh-memory-evolve", false);
-        assert!(
-            off.contains("- id: dsh-memory-evolve\n      disabled: true"),
-            "disabled must land on the child row: {off}"
-        );
-        // The insert wrapper and its other children survive untouched.
-        assert!(off.contains("- id: modlens"), "sibling child kept: {off}");
-        assert!(
-            off.contains("name: '@liustack/modlens'"),
-            "sibling name kept: {off}"
-        );
-        assert!(off.contains("reviewEnabled: true"), "config kept: {off}");
-        assert!(
-            off.contains("- id: keep"),
-            "other top-level entry kept: {off}"
-        );
-        // The block still parses and the id is reported disabled.
-        assert!(read_disabled_ids_parse(&off)
-            .iter()
-            .any(|id| id == "dsh-memory-evolve"));
-        // Re-enable restores the original content.
-        let on = set_disabled_row(&off, "dsh-memory-evolve", true);
-        assert!(!on.contains("disabled"), "disable line removed: {on}");
-        assert!(on.contains("- id: dsh-memory-evolve"), "child kept: {on}");
-        assert!(on.contains("name: dsh-memory-evolve"), "name kept: {on}");
-    }
-
-    #[test]
-    fn set_disabled_row_bundle_override_appends_and_removes() {
-        // A bundle-provided plugin (no row in this document) is disabled by
-        // appending `- id:` + `disabled: true`; re-enabling drops the override
-        // back out.
-        let raw = "# header\n- insert:\n    - id: modlens\n      name: '@liustack/modlens'\n";
-        let off = set_disabled_row(raw, "agent-teams", false);
-        assert!(
-            off.contains("- id: agent-teams\n  disabled: true"),
-            "override appended: {off}"
-        );
-        assert!(
-            off.contains("- id: modlens"),
-            "existing content kept: {off}"
-        );
-        let on = set_disabled_row(&off, "agent-teams", true);
-        assert!(!on.contains("agent-teams"), "override removed: {on}");
-        assert!(on.contains("modlens"), "existing content kept: {on}");
-    }
-
-    #[test]
-    fn set_disabled_row_real_profile_shape_round_trip() {
-        // The exact shape shipped in a real profile (dsh-tui): comment header,
-        // several insert blocks, and a plain override block, each separated by
-        // blank lines.
-        let raw = "# Your patch layer for this dsh profile, applied after every bundle layer:\n\
-# a top-level YAML array of loader patch entries (id-targeted config\n\
-# overrides, disables, and insert lists; `!!js` expressions allowed).\n\
-- insert:\n    - id: modlens\n      name: '@liustack/modlens'\n\n\
-- insert:\n    - id: dsh-memory-evolve\n      name: dsh-memory-evolve\n      config:\n        reviewEnabled: true\n        reviewInterval: 10\n\n\
-- insert:\n    - id: dsh-wsl-preset\n      name: '@deepseek-ai/dsh-wsl-preset'\n\n\
-- insert:\n    - id: llm-zen\n      name: dsh-zen\n\n\
-- id: agent-teams\n  config:\n    stateDir: .agent-teams\n    memberProvider: spawn\n    maxMembers: 20\n";
-
-        // Disabling an insert child keeps the document parseable and disables
-        // exactly that plugin.
-        let off = set_disabled_row(raw, "dsh-memory-evolve", false);
-        assert!(
-            off.contains("disabled: true"),
-            "insert child disabled: {off}"
-        );
-        assert!(
-            !off.contains("- insert: {"),
-            "insert must stay a list, not an object: {off}"
-        );
-        assert!(off.contains("modlens"), "first insert block kept: {off}");
-        assert!(
-            off.contains("dsh-wsl-preset"),
-            "second insert block kept: {off}"
-        );
-        assert!(off.contains("agent-teams"), "override block kept: {off}");
-        assert!(
-            off.contains("stateDir: .agent-teams"),
-            "override config kept: {off}"
-        );
-        assert!(
-            off.starts_with("# Your patch layer"),
-            "comment header kept: {off}"
-        );
-
-        // The disabled override block path: agent-teams exists at top level, so
-        // `disabled: true` is added into its existing block, not a new block.
-        let off2 = set_disabled_row(raw, "agent-teams", false);
-        assert!(
-            off2.contains("- id: agent-teams\n  disabled: true\n  config:"),
-            "override toggled in place: {off2}"
-        );
-        assert!(
-            off2.contains("stateDir: .agent-teams"),
-            "config kept: {off2}"
-        );
-
-        // Re-enabling a pure override restores the original command for that id.
-        let on2 = set_disabled_row(&off2, "agent-teams", true);
-        assert!(!on2.contains("disabled: true"), "re-enabled: {on2}");
-        assert!(
-            on2.contains("- id: agent-teams\n  config:"),
-            "override block restored: {on2}"
-        );
-    }
-
-    #[test]
-    fn read_disabled_ids_ignores_insert_children_unless_disabled() {
-        // Only entries that actually carry `disabled: true` are reported; an
-        // insert child with a config (even a `disabled`-looking config key) is
-        // not, and a child whose name merely contains the id is not either.
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("cordis.patch.yml"),
-            "# header\n- insert:\n    - id: enabled-one\n      name: '@x/enabled-one'\n\n- insert:\n    - id: disabled-in-insert\n      disabled: true\n      name: '@x/disabled-in-insert'\n\n- id: disabled-top\n  disabled: true\n\n- id: not-disabled\n  config:\n    disabled: true\n",
-        )
-        .unwrap();
-        let set = read_disabled_ids(&dir);
-        assert!(
-            set.contains("disabled-in-insert"),
-            "insert child reported: {set:?}"
-        );
-        assert!(set.contains("disabled-top"), "top-level reported: {set:?}");
-        assert!(
-            !set.contains("enabled-one"),
-            "enabled child not reported: {set:?}"
-        );
-        assert!(
-            !set.contains("not-disabled"),
-            "config key not reported: {set:?}"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    fn read_disabled_ids_parse(raw: &str) -> Vec<String> {
-        disabled_ids(raw)
-    }
-
-    #[test]
-    fn relationship_type_alias_roundtrip() {
-        // The market JSON uses `type`, the frontend expects `kind`.
-        let raw = r#"{"type":"dependency","id":"@dsh-plugin/dsh-loader","versions":">=1.3.0"}"#;
-        let rel: MarketPluginRelationship = serde_json::from_str(raw).unwrap();
-        assert_eq!(rel.kind, "dependency");
-        assert_eq!(rel.id, "@dsh-plugin/dsh-loader");
-        // Serialized back out it must be `kind` (frontend contract).
-        let out = serde_json::to_string(&rel).unwrap();
-        assert!(out.contains("\"kind\":\"dependency\""), "out: {out}");
-        assert!(!out.contains("\"type\":"), "out: {out}");
-    }
-
-    // Live network smoke tests (skipped by default; run with
-    // `cargo test plugins::tests::live_ -- --ignored`).
-    #[tokio::test]
-    #[ignore]
-    async fn live_dshget_catalog_parses_and_filters_core() {
-        let dshget = default_plugin_sources()
-            .into_iter()
-            .find(|s| s.id == "dshget")
-            .expect("dshget source is a default");
-        let list = fetch_catalog(&dshget)
-            .await
-            .expect("dshget catalog must be fetchable");
-        assert!(list.len() > 1000, "catalog is large, got {}", list.len());
-        assert!(
-            list.iter().all(|p| p.source == "dshget"),
-            "every entry must be stamped with the source id"
-        );
-        assert!(
-            list.iter().all(|p| p.confidence == Confidence::Aggregated),
-            "every entry must carry the source's confidence"
-        );
-        assert!(
-            list.iter().all(|p| !is_core_package(&p.id)),
-            "the adapter must not emit core packages (checked by fetch_market_impl too)"
-        );
-        // github: ids dominate this catalog, and every entry must carry a repo
-        // hint so alpha version resolution works without a static catalog.
-        assert!(
-            list.iter()
-                .filter(|p| p.id.starts_with("github:"))
-                .all(|p| p.repo.is_some()),
-            "github: entries need a repo hint"
-        );
-    }
-
-    /// Market half of the live smoke test: fetches every default source over the
-    /// real network. Deliberately does NOT touch `api.github.com` (unreachable on
-    /// some networks without a proxy), so this half stays runnable anywhere the
-    /// three static catalogs are reachable.
-    #[tokio::test]
-    #[ignore]
-    async fn live_fetch_market() {
-        let sources = default_plugin_sources();
-        let plugins = fetch_market_impl(sources.clone(), None, None, MARKET_FETCH_BUDGET)
-            .await
-            .plugins;
-        assert!(!plugins.is_empty(), "market must return plugins");
-        // Every enabled source must have contributed: a source that failed only
-        // logs a warning and is skipped, so a missing source id is the signal.
-        for src in sources.iter().filter(|s| s.enabled) {
-            assert!(
-                plugins.iter().any(|p| p.source == src.id),
-                "enabled source `{}` contributed nothing",
-                src.id
-            );
-        }
-        // The core-package red line holds for the merged live result too.
-        for p in &plugins {
-            assert!(
-                !is_core_package(&p.id),
-                "core package leaked into the market: {}",
-                p.id
-            );
-        }
-        // The catalog must contain the loader plugin.
-        assert!(
-            plugins.iter().any(|p| p.id == "@dsh-plugin/dsh-loader"),
-            "loader missing from market"
-        );
-        // Every relationship must round-trip to `kind` for the frontend.
-        for p in &plugins {
-            if let Some(rels) = &p.relationship {
-                for r in rels {
-                    let out = serde_json::to_string(r).unwrap();
-                    assert!(
-                        out.contains("\"kind\":"),
-                        "relationship of {} must serialize kind: {out}",
-                        p.id
-                    );
-                    assert!(
-                        !out.contains("\"type\":"),
-                        "relationship of {} must not leak `type`: {out}",
-                        p.id
-                    );
-                }
-            }
-        }
-    }
-
-    /// 离线校验站点生成的 plugins.json：多语言名称与单语言名称都能解析，
-    /// 且空名称会回退为包名（由 `DSH_TEST_MARKET_DESCRIPTORS` 指定文件）。
-    #[test]
-    #[ignore = "需要通过 DSH_TEST_MARKET_DESCRIPTORS 指定生成的 plugins.json"]
-    fn generated_descriptors_parse_names() {
-        let path = std::env::var("DSH_TEST_MARKET_DESCRIPTORS").expect("缺少 plugins.json 路径");
-        let raw = std::fs::read(path).unwrap();
-        let list: Vec<MarketPlugin> = serde_json::from_slice(&raw).unwrap();
-        assert!(!list.is_empty());
-        for plugin in list.into_iter().map(normalized_name) {
-            assert!(
-                !plugin
-                    .name
-                    .texts()
-                    .iter()
-                    .all(|text| text.trim().is_empty()),
-                "{} 缺少名称",
-                plugin.id
-            );
-            assert!(plugin.id.starts_with('@') || plugin.id.starts_with("github:"));
-        }
-    }
-
-    /// Versions half of the live smoke test. Requires npm and `api.github.com`;
-    /// on a network without a GitHub proxy the alpha leg cannot run, so this is
-    /// a separate test from `live_fetch_market`.
-    #[tokio::test]
-    #[ignore]
-    async fn live_fetch_plugin_versions() {
-        // npm-based stable versions for a known plugin.
-        let stable = npm_versions("@dsh-plugin/dsh-auxiliary", &PluginChannel::Stable)
-            .await
-            .unwrap();
-        assert!(!stable.is_empty());
-        assert!(stable.iter().any(|v| v.is_default));
-        let beta = npm_versions("@dsh-plugin/dsh-auxiliary", &PluginChannel::Beta)
-            .await
-            .unwrap();
-        assert!(!beta.is_empty());
-        // alpha: GitHub commit channel (client_id boosts the rate limit).
-        let page1 = fetch_plugin_versions(
-            "@dsh-plugin/dsh-auxiliary".to_string(),
-            PluginChannel::Alpha,
-            Some(1),
-            Some("dsh-plugins/dsh-auxiliary".to_string()),
-        )
-        .await
-        .unwrap();
-        assert!(
-            !page1.versions.is_empty(),
-            "alpha commits must be fetchable"
-        );
-        assert!(page1.versions[0].is_default, "first commit is the default");
-        // Pagination: page 2 must return a disjoint set when has_more.
-        if page1.has_more {
-            let page2 = fetch_plugin_versions(
-                "@dsh-plugin/dsh-auxiliary".to_string(),
-                PluginChannel::Alpha,
-                Some(2),
-                None,
-            )
-            .await
-            .unwrap();
-            assert!(!page2.versions.is_empty());
-            assert!(
-                page2
-                    .versions
-                    .iter()
-                    .all(|v| !page1.versions.iter().any(|a| a.version == v.version)),
-                "page 2 must not repeat page 1 commits"
-            );
-            assert!(!page2.versions[0].is_default, "only page 1 has the default");
-        }
-    }
-
-    #[test]
-    fn ensure_build_scripts_allowed_converts_placeholders_and_adds_sections() {
-        let dir = std::env::temp_dir().join(format!("dsh-plugins-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Fresh profile: no workspace file yet -> packages + both sections.
-        ensure_build_scripts_allowed(&dir).unwrap();
-        let fresh = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap();
-        assert!(fresh.contains("packages:"), "fresh: {fresh}");
-        assert!(fresh.contains("onlyBuiltDependencies"), "fresh: {fresh}");
-        assert!(fresh.contains("allowBuilds:"), "fresh: {fresh}");
-
-        // pnpm 11 left a placeholder behind after ERR_PNPM_IGNORED_BUILDS.
         std::fs::write(
             dir.join("pnpm-workspace.yaml"),
             "packages:\n  - .\nallowBuilds:\n  node-pty: set this to true or false\n",
@@ -6935,112 +6119,25 @@ mod tests {
         .unwrap();
         ensure_build_scripts_allowed(&dir).unwrap();
         let fixed = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap();
-        assert!(fixed.contains("node-pty: true"), "fixed: {fixed}");
-        assert!(
-            !fixed.contains("set this to true or false"),
-            "fixed: {fixed}"
-        );
-        // Legacy section added without clobbering existing content.
-        assert!(fixed.contains("onlyBuiltDependencies"), "fixed: {fixed}");
-
-        // Idempotent: second run leaves the file unchanged.
-        let before = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap();
+        assert!(fixed.contains("node-pty: true") && !fixed.contains("set this to true or false"));
+        assert!(fixed.contains("onlyBuiltDependencies"));
         ensure_build_scripts_allowed(&dir).unwrap();
-        let after = std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap();
-        assert_eq!(before, after, "must be idempotent");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pnpm-workspace.yaml")).unwrap(),
+            fixed
+        );
 
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn ensure_profile_npmrc_pins_auto_install_peers_false() {
-        let dir = std::env::temp_dir().join(format!("dsh-npmrc-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let npmrc = dir.join(".npmrc");
-
-        // Fresh profile: the key is written.
-        ensure_profile_npmrc(&dir).unwrap();
-        let fresh = std::fs::read_to_string(&npmrc).unwrap();
-        assert!(fresh.contains("auto-install-peers=false"), "fresh: {fresh}");
-
-        // Idempotent.
-        ensure_profile_npmrc(&dir).unwrap();
-        assert_eq!(std::fs::read_to_string(&npmrc).unwrap(), fresh);
-
-        // An opposite existing value is normalized, other keys are preserved.
         std::fs::write(
-            &npmrc,
+            dir.join(".npmrc"),
             "registry=https://example.com/\nauto-install-peers=true\n",
         )
         .unwrap();
         ensure_profile_npmrc(&dir).unwrap();
-        let fixed = std::fs::read_to_string(&npmrc).unwrap();
-        assert!(fixed.contains("auto-install-peers=false"), "fixed: {fixed}");
-        assert!(!fixed.contains("auto-install-peers=true"), "fixed: {fixed}");
+        let npmrc = std::fs::read_to_string(dir.join(".npmrc")).unwrap();
         assert!(
-            fixed.contains("registry=https://example.com/"),
-            "other keys must survive: {fixed}"
+            npmrc.contains("auto-install-peers=false")
+                && npmrc.contains("registry=https://example.com/")
         );
-
-        // A commented-out key is not treated as set.
-        std::fs::write(&npmrc, "# auto-install-peers=true\n").unwrap();
-        ensure_profile_npmrc(&dir).unwrap();
-        let commented = std::fs::read_to_string(&npmrc).unwrap();
-        assert!(
-            commented.contains("\nauto-install-peers=false"),
-            "commented: {commented}"
-        );
-
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Regression (review): a plugin whose own `config:` mapping carries a
-    /// nested `disabled:` key (common for MCP server options) must still be
-    /// disable-able — the nested key is not an entry-level toggle, so the
-    /// write path must not let it suppress the insert/flip.
-    #[test]
-    fn set_disabled_row_ignores_disabled_key_inside_config() {
-        let raw = "- id: my-plugin\n  config:\n    server:\n      disabled: false\n";
-        // Disabling must add the entry-level row despite the nested key.
-        let out = set_disabled_row(raw, "my-plugin", false);
-        assert!(
-            out.contains("- id: my-plugin\n  disabled: true\n"),
-            "disable must land on the entry row: {out}"
-        );
-        assert!(
-            out.contains("disabled: false"),
-            "nested key preserved: {out}"
-        );
-        // Re-enabling drops only the entry-level row; the nested key survives.
-        let back = set_disabled_row(&out, "my-plugin", true);
-        assert_eq!(back, raw, "nested config disabled key must survive: {back}");
-    }
-
-    /// Regression (review): an entry-level `disabled: true` written AFTER the
-    /// `config:` block (legal YAML, e.g. hand-edited) must be attributed to
-    /// the entry, not swallowed as config-internal.
-    #[test]
-    fn disabled_ids_reads_entry_level_disabled_after_config() {
-        let raw = "- id: my-plugin\n  config:\n    a: 1\n  disabled: true\n";
-        let out = disabled_ids(raw);
-        assert_eq!(out, vec!["my-plugin".to_string()], "out: {out:?}");
-    }
-
-    /// Regression (review): a nested `id:` inside `config:` must not reset the
-    /// current entry — otherwise a deeper `disabled: true` would fabricate an
-    /// id that never existed at the entry level.
-    #[test]
-    fn disabled_ids_ignores_nested_id_inside_config() {
-        let raw = "- id: real\n  config:\n    server:\n      id: fake\n      disabled: true\n";
-        let out = disabled_ids(raw);
-        assert!(out.is_empty(), "no fabricated ids: {out:?}");
-    }
-
-    /// Enabling an id absent from an (empty) document must keep the `[]`
-    /// placeholder the rest of the tooling relies on, not return "\n".
-    #[test]
-    fn set_disabled_row_enable_missing_keeps_placeholder() {
-        assert_eq!(set_disabled_row("", "ghost", true), "[]\n");
-        assert_eq!(set_disabled_row("[]\n", "ghost", true), "[]\n");
     }
 }

@@ -169,10 +169,10 @@ type PluginOverrides = BTreeMap<String, PluginOverride>;
 fn validate_plugin_sources(plugins: &PluginOverrides) -> Result<(), String> {
     for (id, plugin) in plugins {
         if plugin.source.is_some()
-            && !plugin
+            && plugin
                 .version
                 .as_deref()
-                .is_some_and(|version| semver::Version::parse(version).is_ok())
+                .is_none_or(|version| semver::Version::parse(version).is_err())
         {
             return Err(format!("插件「{id}」的专用 npm 源必须对应精确版本"));
         }

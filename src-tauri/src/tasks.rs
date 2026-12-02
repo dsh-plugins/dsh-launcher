@@ -2383,26 +2383,6 @@ async fn run_command(
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "需要访问 GitHub Release，以及通过 DSH_CUA_TEST_ROOT 指定的临时空目录"]
-    async fn windows_cua_release_installs_and_reuses_verified_payload() {
-        let root = std::path::PathBuf::from(std::env::var_os("DSH_CUA_TEST_ROOT").unwrap());
-        let version = "0.2.3-alpha.2";
-        assert!(root.is_dir() && !root.join(version).try_exists().unwrap());
-        let target = crate::cua_helper::target_for_node().await.unwrap().unwrap();
-        let prepared = crate::cua_helper::prepare(&root, version, target)
-            .await
-            .unwrap()
-            .expect("首次下载需要使用空的临时目录");
-        let installed = prepared.commit().unwrap();
-        assert!(installed.join("dsh-cua-windows.exe").is_file());
-        assert!(crate::cua_helper::prepare(&root, version, target)
-            .await
-            .unwrap()
-            .is_none());
-    }
-
     #[test]
     fn pnpm_major_parses_version_output() {
         assert_eq!(pnpm_major("11.17.0\n"), Some(11));

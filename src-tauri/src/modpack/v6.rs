@@ -1144,7 +1144,7 @@ async fn ensure_review_node(
             .await
             .ok()
             .and_then(|version| semver::Version::parse(&version).ok());
-            if !found.is_some_and(|version| version.major >= 20) {
+            if found.is_none_or(|version| version.major < 20) {
                 crate::wsl::ensure_node(app, state, "", distro, &root).await?;
             }
         }
