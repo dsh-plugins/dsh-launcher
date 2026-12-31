@@ -1617,7 +1617,6 @@ async function mockCall<T>(cmd: string, args?: Record<string, unknown>): Promise
             repository: 'https://github.com/dsh-plugins/dsh-auxiliary',
             issues: 'https://github.com/dsh-plugins/dsh-auxiliary/issues',
           },
-          relationship: [{ kind: 'dependency', id: '@dsh-plugin/dsh-loader', versions: '>=1.3.0' }],
         },
         {
           id: '@dsh-plugin/dsh-loader',
