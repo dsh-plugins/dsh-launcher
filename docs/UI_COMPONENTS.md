@@ -1,6 +1,6 @@
 # 启动器 Vue 控件
 
-启动器使用 `@dsh-plugin/dsh-ui-components-vue` 的 `0.1.0-dev.45101238362` 版本，版本与完整性信息固定在 pnpm 锁文件中。
+启动器使用 `@dsh-plugin/dsh-ui-components-vue` 的 `0.1.0-dev.45544484387` 版本，版本与完整性信息固定在 pnpm 锁文件中。
 
 - `src/UiRoot.vue` 提供统一的主题、语言和浮层容器，同时覆盖主窗口与独立的终端、更新、启动进度窗口。
 - `src/ui.ts` 按需注册启动器使用的 44 种控件，模板统一使用 `dsh-` 前缀。
