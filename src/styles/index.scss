@@ -116,6 +116,10 @@ body:has(.app-shell) .dsh-ui-portal .dsh-toast-region[data-position$='Right'] {
   --dl-quote-border: #ddd;
 }
 
+.launcher-ui.dsh-ui[data-theme='light'] .arco-switch:not(.arco-switch-checked):not([disabled]) {
+  background-color: rgb(15 23 42 / 20%);
+}
+
 // Override the component library's opaque layout surfaces.
 .launcher-ui.dsh-ui[data-theme][data-radius] .app-shell {
   background: transparent;
